@@ -33,6 +33,28 @@ func TestCFG001_UnrestrictedBashDoubleWildcard(t *testing.T) {
 	}
 }
 
+func TestCFG001_BareToolName_Unrestricted(t *testing.T) {
+	// A bare tool name with no parentheses grants all uses of that tool (docs:
+	// "Bash matches all Bash commands", equivalent to Bash(*)). PowerShell is an
+	// equivalent arbitrary-command surface.
+	for _, entry := range []string{"Bash", "PowerShell", "PowerShell(*)", "PowerShell(**)", " Bash "} {
+		json := `{"permissions":{"allow":["` + entry + `"]}}`
+		f := CFG001.Check(settingsTarget(t, json))
+		if len(f) != 1 || f[0].Severity != finding.Error {
+			t.Errorf("expected 1 Error for unrestricted %q, got %+v", entry, f)
+		}
+	}
+}
+
+func TestCFG001_BareToolName_DenyAsk_NotFlagged(t *testing.T) {
+	// CFG001 scans permissions.allow only; a bare Bash in deny/ask is a restriction,
+	// not a grant, and must not be flagged.
+	f := CFG001.Check(settingsTarget(t, `{"permissions":{"deny":["Bash"],"ask":["PowerShell"]}}`))
+	if len(f) != 0 {
+		t.Errorf("expected no finding for bare Bash/PowerShell in deny/ask, got %+v", f)
+	}
+}
+
 func TestCFG001_ScopedBash_NoFinding(t *testing.T) {
 	f := CFG001.Check(settingsTarget(t, `{"permissions":{"allow":["Bash(go test ./...)","Bash(make *)","Edit(src/*)"]
 }}`))
@@ -45,6 +67,19 @@ func TestCFG001_NoPermissions_NoFinding(t *testing.T) {
 	f := CFG001.Check(settingsTarget(t, `{"env":{"FOO":"bar"}}`))
 	if len(f) != 0 {
 		t.Errorf("expected no finding when permissions absent, got %d", len(f))
+	}
+}
+
+// The 2.1.178 Tool(param:value) grammar is deny/ask-only, and `command` is a
+// canonicalized field Claude Code ignores in that form (Bash(command:*) emits a
+// startup warning and grants nothing). So such an entry in permissions.allow is
+// not an unrestricted grant and CFG001 correctly does not flag it.
+func TestCFG001_CommandParamForm_NotFlagged(t *testing.T) {
+	for _, entry := range []string{"Bash(command:*)", "Bash(command:rm *)", "Bash(run_in_background:true)"} {
+		json := `{"permissions":{"allow":["` + entry + `"]}}`
+		if f := CFG001.Check(settingsTarget(t, json)); len(f) != 0 {
+			t.Errorf("expected no finding for param-form %q (Claude ignores it), got %+v", entry, f)
+		}
 	}
 }
 

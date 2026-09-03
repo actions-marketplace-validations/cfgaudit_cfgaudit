@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -74,6 +75,42 @@ func (s *VSCodeSettings) BoolField(key string) (val, present bool) {
 	return b, true
 }
 
+// StringField returns the value of a string setting and whether it was present as
+// a JSON string. A missing key or a non-string value yields ("", false).
+func (s *VSCodeSettings) StringField(key string) (val string, present bool) {
+	if s == nil {
+		return "", false
+	}
+	raw, ok := s.Raw[key]
+	if !ok {
+		return "", false
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return "", false
+	}
+	return str, true
+}
+
+// ObjectField returns the entries of an object-valued setting and whether the key
+// was present as a JSON object. Entry values stay raw because callers differ: the
+// auto-approve edits map is pattern→bool, while the URL map allows either a bool
+// or an object of per-direction flags.
+func (s *VSCodeSettings) ObjectField(key string) (map[string]json.RawMessage, bool) {
+	if s == nil {
+		return nil, false
+	}
+	raw, ok := s.Raw[key]
+	if !ok {
+		return nil, false
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, false
+	}
+	return m, true
+}
+
 // ParseVSCodeSettings reads and decodes a .vscode/settings.json file. Like
 // tasks.json it is JSONC, so comments and trailing commas are stripped first.
 func ParseVSCodeSettings(path string) (*VSCodeSettings, error) {
@@ -92,6 +129,11 @@ func ParseVSCodeSettings(path string) (*VSCodeSettings, error) {
 // from JSON-with-comments (the format VS Code uses for tasks.json / settings.json)
 // so the result decodes with encoding/json. String literals are left untouched.
 func stripJSONC(b []byte) []byte {
+	// A UTF-8 BOM is not part of the document and json.Unmarshal rejects it. A
+	// real committed .claude-plugin/marketplace.json carries one, and decoding it
+	// strictly turned that file into a scan error rather than an audit (found by
+	// the 504-repo pre-release run).
+	b = bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
 	out := make([]byte, 0, len(b))
 	inString, escaped := false, false
 	for i := 0; i < len(b); i++ {

@@ -14,44 +14,76 @@ jobs:
     name: Build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: true
+      # Check the restored module cache against go.sum before compiling, so a
+      # corrupted or tampered cache fails the build instead of building silently.
+      - run: go mod verify
       - run: go build ./...
 
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: true
+      - run: go mod verify
       - run: go test -race -coverprofile=coverage.out ./...
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: coverage
           path: coverage.out
 
+  # cfgaudit ships macOS and Windows binaries but the required Test job above runs
+  # Linux only. This non-required leg exercises the OS-sensitive code (filepath /
+  # glob discovery, case-sensitivity, line endings) on the other two platforms.
+  # Kept separate rather than matrixing Test, so the branch-protection "Test"
+  # required check keeps its name; Linux is already covered above.
+  test-cross:
+    name: Cross-platform tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    defaults:
+      run:
+        # The Windows runner defaults to PowerShell; force bash so the go
+        # invocation is identical across platforms.
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - run: go mod verify
+      - run: go test -race ./...
+
   lint:
     name: Lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: false
-      - uses: golangci/golangci-lint-action@82606bf257cbaff209d206a39f5134f0cfbfd2ee # v9.2.1
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
           version: latest
 
@@ -59,36 +91,87 @@ jobs:
     name: Security (govulncheck)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version-file: go.mod
           cache: true
-      - uses: golang/govulncheck-action@b625fbe08f3bccbe446d94fbf87fcc875a4f50ee # v1
+      - uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
 
   docker:
     name: Docker build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
-      # Build only (no push): validates the Dockerfile and that the build context
-      # carries everything go:embed needs (e.g. docs/rules/*.md). The release
-      # image build runs on tags in docker.yml; this catches drift in PRs.
-      - uses: docker/build-push-action@f9f3042f7e2789586610d6e8b85c8f03e5195baf # v7.2.0
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      # Build and load (no push): validates the Dockerfile and that the build
+      # context carries everything go:embed needs (e.g. docs/rules/*.md), and
+      # produces a local image for Trivy to scan. The release image build runs on
+      # tags in docker.yml; this catches drift in PRs.
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
           context: .
           push: false
+          load: true
+          tags: cfgaudit:ci
+      # Scan the base image's OS packages for CVEs — the gap Dependabot's docker
+      # ecosystem can only paper over with tag bumps. The Go binary's own vulns are
+      # covered by govulncheck (reachability-aware), so scan OS packages only:
+      # gating on all Go-stdlib CVEs would flake red whenever the pinned Go builder
+      # trails the latest patch. ignore-unfixed skips CVEs with no available fix so
+      # only an actionable base-image bump blocks the build.
+      - name: Trivy image scan (OS packages)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: cfgaudit:ci
+          format: table
+          severity: CRITICAL,HIGH
+          vuln-type: os
+          ignore-unfixed: true
+          exit-code: '1'
+
+  hadolint:
+    name: Security (hadolint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Lints the Dockerfile itself for issues neither Trivy (CVEs in the built
+      # image) nor dockle (the image's runtime config) sees: unpinned base tags,
+      # shell pitfalls, wasteful layers. Piped over stdin so hadolint needs no
+      # access to the build context.
+      - name: Lint Dockerfile
+        run: docker run --rm -i hadolint/hadolint:v2.14.0 hadolint - < Dockerfile
+
+  dockle:
+    name: Security (dockle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build image
+        run: docker build -t cfgaudit:ci .
+      # CIS hardening checks on the built image — the non-root user (CIS-DI-0001)
+      # and credentials leaked into layers. --exit-level warn gates on WARN and
+      # above; the remaining INFO findings (Docker content trust, HEALTHCHECK) do
+      # not apply to a short-lived, non-daemon CLI container.
+      - name: Lint image
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            goodwithtech/dockle:v0.4.15 --exit-code 1 --exit-level warn cfgaudit:ci
 
   action:
     name: Action smoke test
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Run the composite action from this checkout against the repo itself.
@@ -115,10 +198,14 @@ jobs:
     name: Security (zizmor)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Install zizmor
-        run: pip install zizmor
+        # Pinned: zizmor 1.27.0 logs a passed --gh-token in cleartext
+        # (GHSA-f42p-wjw5-97qh), fixed in 1.28.0. This job passes GITHUB_TOKEN,
+        # so an unpinned install could pull the leaking version and print the
+        # token into the public Actions log.
+        run: pip install zizmor==1.28.0
       - name: Run zizmor
         run: zizmor --gh-token "${{ secrets.GITHUB_TOKEN }}" .github/workflows/

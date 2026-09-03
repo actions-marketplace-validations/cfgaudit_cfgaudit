@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -121,7 +122,7 @@ func main() {
 	case "json":
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
-		_ = enc.Encode(all)
+		_ = enc.Encode(withTaxonomy(all))
 	case "sarif":
 		if err := encodeSARIF(os.Stdout, all, cfgauditVersion, rules.All); err != nil {
 			fmt.Fprintf(os.Stderr, "cfgaudit: sarif encode: %v\n", err)
@@ -387,15 +388,27 @@ func buildTargets(dir string, includeUser bool) ([]*rules.Target, error) {
 	}
 	targets = append(targets, gem...)
 
-	// OpenAI Codex CLI config.toml (~/.codex/, only with --user — Codex config is
-	// user-global, not project-merged). Carries approval_policy / sandbox_mode
-	// (CFG063/064) and [mcp_servers] rides ProjectMCP. AGENTS.md (the committed
-	// project surface) rides instructionTargets above.
-	cdx, err := codexTargets(includeUser)
+	// OpenAI Codex CLI config.toml. Codex IS project-merged: besides the user
+	// ${CODEX_HOME}/config.toml it loads a repo-local .codex/config.toml (both at
+	// the git root and by walking parents), so the committed file is scanned
+	// without --user. Carries approval_policy / sandbox_mode (CFG063/064) and
+	// [mcp_servers] rides ProjectMCP. AGENTS.md rides instructionTargets above.
+	cdx, err := codexTargets(dir, includeUser)
 	if err != nil {
 		return nil, err
 	}
 	targets = append(targets, cdx...)
+
+	// qwen-code settings.json (.qwen/, and ~/.qwen/ with --user). A diverged Gemini
+	// CLI fork; its mcpServers ride ProjectMCP so the MCP rules apply, attributed to
+	// the settings file. QWEN.md and .qwen/{agents,commands,skills} ride
+	// instructionTargets above. qwen ships folder trust off by default, so a
+	// committed .qwen/settings.json applies with no trust prompt (#390).
+	qwen, err := qwenTargets(dir, includeUser)
+	if err != nil {
+		return nil, err
+	}
+	targets = append(targets, qwen...)
 
 	// Continue config.yaml (.continue/, and ~/.continue/ with --user). Its
 	// mcpServers list rides ProjectMCP so the MCP rules apply; inline apiKey
@@ -499,9 +512,59 @@ func parseContinueOptional(path string) (*parser.ContinueConfig, error) {
 // (~/.codex/config.toml, scanned only with --user). The Codex-specific fields
 // drive CFG063/064; [mcp_servers] are attached as ProjectMCP so the shared MCP
 // rules fire, attributed to the config file.
-func codexTargets(includeUser bool) ([]*rules.Target, error) {
+func codexTargets(dir string, includeUser bool) ([]*rules.Target, error) {
+	var targets []*rules.Target
+
+	// Project layer: a committed <repo>/.codex/config.toml. Codex resolves this
+	// from the git root and by walking parent directories; the scanned root is the
+	// committable form of both, and a parent outside the repo is not something a
+	// clone ships.
+	//
+	// The bare ${PWD}/config.toml layer is deliberately NOT scanned: the filename
+	// is far too generic (Hugo, Zola and others use it), so decoding every repo's
+	// config.toml as Codex config would turn an unrelated malformed file into a
+	// hard scan error for no coverage gain — the committed Codex form is
+	// .codex/config.toml.
+	projectPath := filepath.Join(dir, ".codex", "config.toml")
+	projectCfg, err := parseCodexOptional(projectPath)
+	if err != nil {
+		return nil, err
+	}
+	if projectCfg != nil {
+		// Codex refuses a subset of keys from a project layer; drop them so we do
+		// not report configuration the CLI ignores.
+		projectCfg.ApplyProjectLayerDenylist()
+		targets = append(targets, &rules.Target{
+			Scope:          finding.ScopeProject,
+			Codex:          projectCfg,
+			CodexFile:      projectPath,
+			ProjectMCP:     projectCfg.MCPServerMap(),
+			ProjectMCPFile: projectPath,
+			// Inline [hooks] rides the same target: `hooks` is not on the
+			// project-layer denylist, so a committed table is discovered (#431).
+			CodexHooks:     projectCfg.HookEvents(),
+			CodexHooksFile: projectPath,
+		})
+	}
+
+	// .codex/hooks.json is the file twin of the inline [hooks] table, loaded from
+	// the same project .codex folder and independent of config.toml, so it is
+	// scanned even when no config.toml is present.
+	hooksPath := filepath.Join(dir, ".codex", "hooks.json")
+	codexHooks, err := loadCodexHooksOptional(hooksPath)
+	if err != nil {
+		return nil, err
+	}
+	if !codexHooks.Empty() {
+		targets = append(targets, &rules.Target{
+			Scope:          finding.ScopeProject,
+			CodexHooks:     codexHooks,
+			CodexHooksFile: hooksPath,
+		})
+	}
+
 	if !includeUser {
-		return nil, nil
+		return targets, nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -513,15 +576,15 @@ func codexTargets(includeUser bool) ([]*rules.Target, error) {
 		return nil, err
 	}
 	if cc == nil {
-		return nil, nil
+		return targets, nil
 	}
-	return []*rules.Target{{
+	return append(targets, &rules.Target{
 		Scope:          finding.ScopeUser,
 		Codex:          cc,
 		CodexFile:      path,
 		ProjectMCP:     cc.MCPServerMap(),
 		ProjectMCPFile: path,
-	}}, nil
+	}), nil
 }
 
 // parseCodexOptional parses a Codex config.toml, returning (nil, nil) when the
@@ -587,6 +650,58 @@ func parseGeminiOptional(path string) (*parser.GeminiSettings, error) {
 		return nil, err
 	}
 	return gs, nil
+}
+
+// qwenTargets discovers qwen-code settings.json files — .qwen/settings.json
+// (project) and ~/.qwen/settings.json (user, only with --user) — and returns one
+// target per present file, mapping mcpServers onto ProjectMCP so the shared MCP
+// rules fire, attributed to the settings file. The qwen-specific approval /
+// sandbox / hooks surface is scoped to follow-up rules (#390).
+func qwenTargets(dir string, includeUser bool) ([]*rules.Target, error) {
+	var targets []*rules.Target
+	add := func(path string, scope finding.Scope) error {
+		qs, err := parseQwenOptional(path)
+		if err != nil {
+			return err
+		}
+		if qs == nil {
+			return nil
+		}
+		targets = append(targets, &rules.Target{
+			Scope:          scope,
+			Qwen:           qs,
+			QwenFile:       path,
+			ProjectMCP:     qs.MCPServerMap(),
+			ProjectMCPFile: path,
+		})
+		return nil
+	}
+	if err := add(filepath.Join(dir, ".qwen", "settings.json"), finding.ScopeProject); err != nil {
+		return nil, err
+	}
+	if includeUser {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil, fmt.Errorf("resolve home directory: %w", err)
+		}
+		if err := add(filepath.Join(home, ".qwen", "settings.json"), finding.ScopeUser); err != nil {
+			return nil, err
+		}
+	}
+	return targets, nil
+}
+
+// parseQwenOptional parses a qwen-code settings.json, returning (nil, nil) when
+// the file does not exist so callers can treat absence as "no target".
+func parseQwenOptional(path string) (*parser.QwenSettings, error) {
+	qs, err := parser.ParseQwenSettings(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return qs, nil
 }
 
 // vscodeTargets discovers committable VS Code workspace files under dir and
@@ -662,23 +777,71 @@ var (
 		".cursorrules",
 		".windsurfrules",
 		"AGENTS.md",
+		// The local sibling of AGENTS.md. Devin CLI's configuration-import
+		// reference lists it among the "standard project rules" it reads
+		// alongside AGENTS.md, AGENT.md and .windsurfrules (#474).
+		"AGENTS.local.md",
+		"AGENT.md",  // singular — Amp's convention, also loaded by xAI's Grok CLI
 		"GEMINI.md", // Gemini CLI project instruction file (analog to CLAUDE.md)
+		"QWEN.md",   // qwen-code project instruction file (verified: DEFAULT_CONTEXT_FILENAME)
 		filepath.Join(".github", "copilot-instructions.md"),
+		// Windsurf's project-wide rules file, the sibling of .windsurf/rules/*.md
+		// in agentInstructionGlobs below. Devin CLI imports both (#474).
+		filepath.Join(".windsurf", "global_rules.md"),
 	}
+	// Matching is case-sensitive (exact filename). Some agents also load
+	// mixed-case spellings such as `Agents.md` / `Claude.md`; those are
+	// deliberately out of scope here. Case-insensitive filename discovery is a
+	// cross-cutting change — it would alter discovery for every agent and needs a
+	// custom walk (Go's filepath.Glob is case-sensitive) — so it is left to a
+	// separate decision rather than folded into this list. This is the same
+	// case-sensitivity surface CFG028 already reasons about for trust files.
 	agentInstructionGlobs = []string{
 		filepath.Join(".cursor", "rules", "*.md"),
 		filepath.Join(".cursor", "rules", "*.mdc"),
+		// Cursor custom commands (Cursor 1.6+). The filename becomes the slash
+		// command and the file's entire content becomes the prompt, so a committed
+		// file is instruction context on the same footing as .claude/commands/*.md,
+		// which this list already covers for Claude Code. User-invoked rather than
+		// auto-loaded, like every command directory here.
+		filepath.Join(".cursor", "commands", "*.md"),
 		filepath.Join(".windsurf", "rules", "*.md"),
 		// GitHub Copilot path-specific instructions (newer than the repo-wide
 		// .github/copilot-instructions.md, which is in agentInstructionFiles) —
 		// committed Markdown loaded as Copilot context, same prompt-injection surface.
 		filepath.Join(".github", "instructions", "*.instructions.md"),
+		// GitHub Copilot custom agents (#439). The body is the agent's system
+		// prompt, so the instruction-content rules apply, and the frontmatter can
+		// carry an inline mcp-servers block (see attachSubagentBlocks). Copilot
+		// recognises both *.md and *.agent.md here — the *.agent.md spelling wins
+		// when both exist for the same base name — and the plain *.md glob already
+		// matches both, so one pattern covers the directory.
+		filepath.Join(".github", "agents", "*.md"),
 		// Claude Code custom subagents, slash commands, and skills — Markdown with a
 		// YAML frontmatter (description trigger, allowed-tools) read as trusted
 		// context. Skills live one directory deep: .claude/skills/<name>/SKILL.md.
 		filepath.Join(".claude", "agents", "*.md"),
 		filepath.Join(".claude", "commands", "*.md"),
 		filepath.Join(".claude", "skills", "*", "SKILL.md"),
+		// .claude/rules/ is NOT listed here: Claude Code discovers it recursively
+		// (subdirectories allowed), which the single-level filepath.Glob above can't
+		// express, so it is collected by claudeRulesFiles instead (#325).
+		// xAI Grok CLI project rules and agent definitions — committable Markdown
+		// read as trusted context (#384). Grok discovers .grok/rules single-level
+		// (by *.md extension, no recursion) and .grok/agents/*.md, so a plain glob
+		// matches; the instruction-content rules apply to the body. Grok's agent
+		// frontmatter fields (permissionMode, tools) are a separate rule (#386).
+		filepath.Join(".grok", "rules", "*.md"),
+		filepath.Join(".grok", "agents", "*.md"),
+		// qwen-code custom subagents, slash commands, and skills — committable
+		// Markdown read as trusted context (#390). Verified to exist: .qwen/agents/*.md
+		// (native frontmatter has NO permission field, so CFG085 is correctly not
+		// extended — only the instruction-content rules apply to the body),
+		// .qwen/commands/*.md, and one-deep .qwen/skills/<name>/SKILL.md. (.qwen/rules
+		// was NOT found in source and is deliberately omitted.)
+		filepath.Join(".qwen", "agents", "*.md"),
+		filepath.Join(".qwen", "commands", "*.md"),
+		filepath.Join(".qwen", "skills", "*", "SKILL.md"),
 	}
 	// userInstructionGlobs are scanned only with --user (relative to $HOME): the
 	// user-global subagents, slash commands, and skills apply to every project.
@@ -687,6 +850,7 @@ var (
 		filepath.Join(".claude", "commands", "*.md"),
 		filepath.Join(".claude", "skills", "*", "SKILL.md"),
 		filepath.Join(".gemini", "GEMINI.md"), // Gemini CLI user-global instruction file
+		filepath.Join(".qwen", "QWEN.md"),     // qwen-code user-global instruction file
 	}
 )
 
@@ -719,6 +883,34 @@ func instructionTargets(dir string, includeUser bool) ([]*rules.Target, error) {
 	if err := addGlobs(dir, agentInstructionGlobs, finding.ScopeProject); err != nil {
 		return nil, err
 	}
+	projRules, err := claudeRulesFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range projRules {
+		paths = append(paths, scopedPath{m, finding.ScopeProject})
+	}
+	projSkills, err := agentSkillsFiles(dir, projectSkillsDirs)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range projSkills {
+		paths = append(paths, scopedPath{m, finding.ScopeProject})
+	}
+	projKimi, err := kimiAgentFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range projKimi {
+		paths = append(paths, scopedPath{m, finding.ScopeProject})
+	}
+	projGemini, err := geminiAgentFiles(dir)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range projGemini {
+		paths = append(paths, scopedPath{m, finding.ScopeProject})
+	}
 	if includeUser {
 		home, err := os.UserHomeDir()
 		if err != nil {
@@ -727,9 +919,42 @@ func instructionTargets(dir string, includeUser bool) ([]*rules.Target, error) {
 		if err := addGlobs(home, userInstructionGlobs, finding.ScopeUser); err != nil {
 			return nil, err
 		}
+		userRules, err := claudeRulesFiles(home)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range userRules {
+			paths = append(paths, scopedPath{m, finding.ScopeUser})
+		}
+		userSkills, err := agentSkillsFiles(home, userSkillsDirs)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range userSkills {
+			paths = append(paths, scopedPath{m, finding.ScopeUser})
+		}
 	}
 
 	var targets []*rules.Target
+	// A skills root where two SKILL.md files claim the same frontmatter name has
+	// a silently dropped skill in it (#501). The collision lives entirely inside
+	// the scanned tree, so it is indexed here rather than needing a list of what
+	// the agent ships.
+	for _, rel := range projectSkillsDirs {
+		root := filepath.Join(dir, rel)
+		collisions, err := parser.SkillNameCollisions(root)
+		if err != nil {
+			return nil, err
+		}
+		if len(collisions) > 0 {
+			targets = append(targets, &rules.Target{
+				Scope:              finding.ScopeProject,
+				SkillCollisions:    collisions,
+				SkillCollisionRoot: rel,
+			})
+		}
+	}
+
 	for _, p := range paths {
 		content, err := loadClaudeMD(p.path)
 		if err != nil {
@@ -738,13 +963,289 @@ func instructionTargets(dir string, includeUser bool) ([]*rules.Target, error) {
 		if content == "" {
 			continue
 		}
-		targets = append(targets, &rules.Target{
+		target := &rules.Target{
 			Scope:              p.scope,
 			InstructionFile:    p.path,
 			InstructionContent: content,
-		})
+		}
+		attachSubagentBlocks(target)
+		targets = append(targets, target)
 	}
 	return targets, nil
+}
+
+// attachSubagentBlocks decodes the nested execution blocks an agent-definition
+// file can carry in its frontmatter and hangs them on the target so the shared
+// rule families reach them. Which blocks exist depends on whose agent file it is:
+//
+//   - Claude Code, .claude/agents/*.md (#428): `hooks:` become command sites, and
+//     the inline `mcpServers:` list rides ProjectMCP like the servers in .mcp.json.
+//   - GitHub Copilot, .github/agents/*.md (#439): the kebab-case `mcp-servers:`
+//     mapping rides ProjectMCP. Copilot's custom-agent frontmatter has no hooks
+//     block — its hooks come from config dirs and plugin manifests, not from an
+//     agent file — so none is decoded here.
+//
+// Other agents' subagent files are a different contract again: Grok's frontmatter
+// carries permissionMode but no hooks/mcpServers, and qwen's has neither, so
+// decoding these keys there would report fields the agent never reads.
+//
+// Plugin-loaded agents are out of scope by construction: Claude Code ignores
+// hooks/mcpServers/permissionMode for them, and cfgaudit only builds instruction
+// targets from SKILL.md inside a plugin package, never from its agents/.
+func attachSubagentBlocks(t *rules.Target) {
+	if t == nil {
+		return
+	}
+	claude := isClaudeSubagentFile(t.InstructionFile)
+	copilot := isCopilotAgentFile(t.InstructionFile)
+	gemini := isGeminiAgentFile(t.InstructionFile)
+	if !claude && !copilot && !gemini {
+		return
+	}
+	fm, ok := parser.InstructionFrontmatter(t.InstructionContent)
+	if !ok {
+		return
+	}
+
+	if gemini {
+		if servers := parser.GeminiAgentMCPServers(fm); len(servers) > 0 {
+			t.ProjectMCP = servers
+			t.ProjectMCPFile = t.InstructionFile
+		}
+		// A file is either a local agent (mcp_servers) or a remote one
+		// (agent_card_url / agent_card_json / auth); the two schemas are separate
+		// and strict, so both are decoded and at most one will be present.
+		t.GeminiRemote = parser.GeminiAgentRemote(fm)
+		return
+	}
+
+	if copilot {
+		if servers := parser.CopilotAgentMCPServers(fm); len(servers) > 0 {
+			t.ProjectMCP = servers
+			t.ProjectMCPFile = t.InstructionFile
+		}
+		return
+	}
+
+	blocks := parser.SubagentFrontmatterBlocks(fm)
+	if blocks == nil {
+		return
+	}
+	if len(blocks.Hooks) > 0 {
+		t.SubagentHooks = blocks.Hooks
+		t.SubagentHooksFile = t.InstructionFile
+	}
+	if len(blocks.MCPServers) > 0 {
+		t.ProjectMCP = blocks.MCPServers
+		t.ProjectMCPFile = t.InstructionFile
+	}
+	// A type:"prompt" hook in this frontmatter is deliberately NOT added as an
+	// instruction source the way settings.json prompt-hooks are. The whole agent
+	// file, frontmatter included, is already the target's InstructionContent, so
+	// the content rules scan that prompt text once and report it at its real line
+	// number; registering it again would double-report the same phrase.
+}
+
+// isClaudeSubagentFile reports whether path is a Markdown file directly inside a
+// .claude/agents directory, the only location whose frontmatter Claude Code reads
+// for the nested hooks/mcpServers blocks.
+func isClaudeSubagentFile(path string) bool {
+	return isAgentDefinitionFile(path, ".claude")
+}
+
+// isCopilotAgentFile reports whether path is a Markdown file directly inside a
+// .github/agents directory. Copilot accepts both the *.md and *.agent.md
+// spellings there; both end in .md, so no separate check is needed.
+func isCopilotAgentFile(path string) bool {
+	return isAgentDefinitionFile(path, ".github")
+}
+
+// isGeminiAgentFile reports whether path is a Markdown file directly inside a
+// .gemini/agents directory. Gemini skips names starting with "_", but a file that
+// reached here already passed that filter in geminiAgentFiles.
+func isGeminiAgentFile(path string) bool {
+	return isAgentDefinitionFile(path, ".gemini")
+}
+
+// isAgentDefinitionFile reports whether path is a Markdown file directly inside
+// <parent>/agents.
+func isAgentDefinitionFile(path, parent string) bool {
+	if path == "" || !strings.EqualFold(filepath.Ext(path), ".md") {
+		return false
+	}
+	dir := filepath.Dir(path)
+	return filepath.Base(dir) == "agents" && filepath.Base(filepath.Dir(dir)) == parent
+}
+
+// geminiAgentFiles returns the Gemini CLI agent definitions in <base>/.gemini/agents.
+//
+// Not a plain glob, because Gemini's loader filters the directory itself
+// (packages/core/src/agents/agentLoader.ts, loadAgentsFromDirectory): a single
+// readdir with no recursion, files only, `.md` only, and **names starting with
+// "_" are skipped**. A `*.md` glob would report an `_draft.md` Gemini never
+// loads.
+//
+// The bodies are agent system prompts, so they are instruction content; the
+// frontmatter's mcpServers block is attached separately (see attachSubagentBlocks).
+func geminiAgentFiles(base string) ([]string, error) {
+	dir := filepath.Join(base, ".gemini", "agents")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s: %w", dir, err)
+	}
+	var out []string
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || strings.HasPrefix(name, "_") || !strings.EqualFold(filepath.Ext(name), ".md") {
+			continue
+		}
+		out = append(out, filepath.Join(dir, name))
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// claudeRulesFiles returns every *.md file under <base>/.claude/rules, discovered
+// recursively. Claude Code loads .claude/rules/**/*.md as trusted instruction
+// context at the same priority as CLAUDE.md — unconditional files at launch and
+// conditional ones (carrying a `paths:` frontmatter) when a matching file is read
+// — and walks subdirectories to find them, so unlike the single-level globs this
+// needs a full walk (#325). A missing rules directory yields no files and no
+// error; results are sorted for deterministic ordering.
+// projectSkillsDirs and userSkillsDirs are the skills directories walked
+// recursively by agentSkillsFiles, on top of the one-deep <agent>/skills globs in
+// agentInstructionGlobs.
+//
+//   - `.agents/skills/` is a cross-agent convention: it is read from the scanned
+//     project (not just the vendor's own repo) by OpenHands, OpenAI Codex,
+//     charmbracelet/crush, block/goose, and Moonshot's Kimi Code — each loading a
+//     committed SKILL.md there as trusted skill context, verified against those
+//     five codebases (#394).
+//   - `.github/skills/` is GitHub Copilot's project-skills directory (#438).
+//     GitHub documents `.github/skills`, `.claude/skills` and `.agents/skills` as
+//     the three interchangeable project locations, and the customization spec
+//     checked into the microsoft/vscode tree
+//     (src/vs/sessions/copilot-customizations-spec.md, compiled from
+//     github/copilot-agent-runtime) lists all three under one loader
+//     (`loader.ts` collectProjectDirs). A skill committed there is read by Copilot
+//     CLI, the cloud agent, the Copilot app, VS Code agent mode, and — GA since
+//     2026-07-29 — Copilot code review, which reviews pull requests.
+//
+// `.github/skills` is project-only: Copilot's personal-skills locations are
+// `~/.copilot/skills` and `~/.agents/skills`, not `~/.github/skills`, so it is
+// deliberately absent from userSkillsDirs rather than mirrored there.
+var (
+	projectSkillsDirs = []string{
+		filepath.Join(".agents", "skills"),
+		filepath.Join(".github", "skills"),
+	}
+	userSkillsDirs = []string{
+		filepath.Join(".agents", "skills"),
+	}
+)
+
+// agentSkillsFiles returns every SKILL.md under each of <base>/<dir>, discovered
+// recursively. A skill is instruction text, so the content rules apply to it
+// exactly as they do to .claude/skills/*/SKILL.md.
+//
+// Recursive walk (not filepath.Glob) because the agents discover subdirectories,
+// like .claude/rules (#325). For .github/skills the documented layout is one deep
+// (.github/skills/<name>/SKILL.md) and the spec also allows a flat
+// .github/skills/SKILL.md; the walk is a superset of both, and costs no false
+// positives because only files named SKILL.md are collected. That exact-name
+// filter is also why .claude/skills is treated this way — OpenHands additionally
+// loads plain *.md under its skills dir, but scanning a skill's bundled helper
+// markdown as instruction content would be a false positive, so that superset is
+// deliberately left out.
+//
+// A missing directory yields no files and no error; results are deduplicated
+// (a path reachable through two configured dirs is reported once) and sorted for
+// deterministic ordering.
+func agentSkillsFiles(base string, dirs []string) ([]string, error) {
+	seen := make(map[string]bool)
+	var out []string
+	for _, rel := range dirs {
+		root := filepath.Join(base, rel)
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if !d.IsDir() && strings.EqualFold(filepath.Base(path), "SKILL.md") && !seen[path] {
+				seen[path] = true
+				out = append(out, path)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// kimiAgentFiles returns every *.md under <base>/.kimi-code/agents and
+// <base>/.agents/agents, discovered recursively. Kimi Code loads project agent
+// definitions from both directories (resolved from the nearest .git ancestor of
+// the working directory), scanning subdirectories, so — like claudeRulesFiles —
+// this needs a full walk rather than a single-level glob. A committed file there
+// is trusted instruction context with no trust gate, and its frontmatter can carry
+// override: true (CFG092). A missing directory yields no files and no error;
+// results are sorted for deterministic ordering.
+func kimiAgentFiles(base string) ([]string, error) {
+	var out []string
+	for _, rel := range []string{
+		filepath.Join(".kimi-code", "agents"),
+		filepath.Join(".agents", "agents"),
+	} {
+		root := filepath.Join(base, rel)
+		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if !d.IsDir() && strings.EqualFold(filepath.Ext(path), ".md") {
+				out = append(out, path)
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+func claudeRulesFiles(base string) ([]string, error) {
+	root := filepath.Join(base, ".claude", "rules")
+	var out []string
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			// A missing .claude/rules directory is the common case — not an error.
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if !d.IsDir() && strings.EqualFold(filepath.Ext(path), ".md") {
+			out = append(out, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Strings(out)
+	return out, nil
 }
 
 // loadClaudeMD reads a CLAUDE.md file. A missing file yields ("", nil); the raw
@@ -789,6 +1290,261 @@ func loadProjectMCP(dir string) (map[string]parser.MCPServer, string, error) {
 	return servers, path, nil
 }
 
+// agentHookTargets discovers Cursor's .cursor/hooks.json and Copilot's hooks:
+// the .github/hooks/*.json files plus the inline `hooks` table in
+// .github/copilot/settings.json, which the CLI's own help describes as "the same
+// schema as .github/hooks/*.json" acting "as repo-level hooks". A malformed file
+// is an error, like the other config loaders.
+//
+// Copilot's disableAllHooks is global rather than per-file — "whether to disable
+// all hooks (repo-level and user-level)" — so a repository settings file setting
+// it true suppresses every Copilot hook target here, the inline table and the
+// .github/hooks files alike. Reporting past it is the false positive #433 found
+// in Continue's equivalent. Cursor's hooks are unaffected: different agent,
+// different switch.
+func agentHookTargets(dir string) ([]*rules.Target, error) {
+	var targets []*rules.Target
+	add := func(path, kind string) error {
+		h, err := parser.ParseAgentHooks(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if len(h.Hooks) == 0 {
+			return nil
+		}
+		targets = append(targets, &rules.Target{
+			Scope:          finding.ScopeProject,
+			AgentHooks:     h,
+			AgentHooksFile: path,
+			AgentHooksKind: kind,
+		})
+		return nil
+	}
+	if err := add(filepath.Join(dir, ".cursor", "hooks.json"), "Cursor"); err != nil {
+		return nil, err
+	}
+	// The repository settings file decides whether any Copilot hook runs at all,
+	// and contributes an inline table of its own. The CLI's own settings map is
+	// {repo: ".github/copilot/settings.json", local: ".github/copilot/settings.local.json"},
+	// and the local twin is gitignored by design, so a committed one gets the
+	// project-local scope cfgaudit already uses for the Claude and Continue twins
+	// (#534). disableAllHooks is global, so either file switching hooks off drops
+	// the inline tables of both.
+	copilotSettingsFiles := []struct {
+		rel   string
+		scope finding.Scope
+	}{
+		{filepath.Join(".github", "copilot", "settings.json"), finding.ScopeProject},
+		{filepath.Join(".github", "copilot", "settings.local.json"), finding.ScopeProjectLocal},
+	}
+	var copilotHookTargets []*rules.Target
+	for _, cs := range copilotSettingsFiles {
+		path := filepath.Join(dir, cs.rel)
+		cfg, err := loadCopilotSettingsOptional(path)
+		if err != nil {
+			return nil, err
+		}
+		if cfg.HooksDisabled() {
+			return targets, nil
+		}
+		if inline := cfg.InlineHooks(); inline != nil {
+			copilotHookTargets = append(copilotHookTargets, &rules.Target{
+				Scope:          cs.scope,
+				AgentHooks:     inline,
+				AgentHooksFile: path,
+				AgentHooksKind: "Copilot",
+			})
+		}
+	}
+	targets = append(targets, copilotHookTargets...)
+
+	// Copilot reads every *.json in .github/hooks, not one fixed filename.
+	matches, err := filepath.Glob(filepath.Join(dir, ".github", "hooks", "*.json"))
+	if err != nil {
+		return nil, fmt.Errorf("glob copilot hooks: %w", err)
+	}
+	sort.Strings(matches)
+	for _, m := range matches {
+		if err := add(m, "Copilot"); err != nil {
+			return nil, err
+		}
+	}
+	return targets, nil
+}
+
+// loadDevinConfigOptional parses .devin/config.json, returning (nil, nil) when it
+// does not exist. A malformed file is an error, so a Devin config that is
+// silently not being scanned is reported rather than treated as empty.
+func loadDevinConfigOptional(path string) (*parser.DevinConfig, error) {
+	c, err := parser.ParseDevinConfig(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// loadCursorPermissionsOptional parses .cursor/permissions.json, returning
+// (nil, nil) when it does not exist. A malformed file is an error, so a
+// permissions file that is silently not being scanned is reported rather than
+// treated as empty.
+func loadCursorPermissionsOptional(path string) (*parser.CursorPermissions, error) {
+	p, err := parser.ParseCursorPermissions(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return p, nil
+}
+
+// loadZedDebugOptional parses .zed/debug.json, returning (nil, nil) when it does
+// not exist. A malformed file is an error, so a debug file that is silently not
+// being scanned is reported rather than treated as empty.
+func loadZedDebugOptional(path string) (*parser.ZedDebug, error) {
+	z, err := parser.ParseZedDebug(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return z, nil
+}
+
+// loadZedTasksOptional parses .zed/tasks.json, returning (nil, nil) when it does
+// not exist. A malformed file is an error, so a task file that is silently not
+// being scanned is reported rather than treated as empty.
+func loadZedTasksOptional(path string) (*parser.ZedTasks, error) {
+	z, err := parser.ParseZedTasks(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return z, nil
+}
+
+// loadContinueHooksOptional parses a Continue settings file, returning
+// (nil, nil) when it does not exist. A malformed file is an error, so a settings
+// file that is silently not being scanned is reported rather than treated as
+// empty.
+func loadContinueHooksOptional(path string) (*parser.ContinueHooks, error) {
+	h, err := parser.ParseContinueHooks(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return h, nil
+}
+
+// loadCodexHooksOptional parses .codex/hooks.json, returning (nil, nil) when it
+// does not exist. A malformed file is an error, so a hooks file that is silently
+// not being scanned is reported rather than treated as empty.
+func loadCodexHooksOptional(path string) (*parser.CodexHooks, error) {
+	h, err := parser.ParseCodexHooksJSON(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return h, nil
+}
+
+// loadCursorSandboxOptional parses .cursor/sandbox.json, returning (nil, nil)
+// when it does not exist. A malformed file is an error, so a sandbox profile that
+// is silently not being scanned is reported rather than treated as empty.
+func loadCursorSandboxOptional(path string) (*parser.CursorSandbox, error) {
+	s, err := parser.ParseCursorSandbox(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return s, nil
+}
+
+// loadCopilotSettingsOptional parses .github/copilot/settings.json, returning
+// (nil, nil) when it does not exist. A malformed file is an error, so a settings
+// file that is silently not being scanned is reported rather than treated as
+// empty.
+func loadCopilotSettingsOptional(path string) (*parser.CopilotSettings, error) {
+	c, err := parser.ParseCopilotSettings(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// loadOpenCodeConfigOptional parses opencode.json, returning (nil, nil) when the
+// file does not exist. A malformed file is an error, so a config that is
+// silently not being scanned is reported rather than mistaken for empty.
+func loadOpenCodeConfigOptional(path string) (*parser.OpenCodeConfig, error) {
+	c, err := parser.ParseOpenCodeConfig(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// loadGrokConfigOptional parses .grok/config.toml, returning (nil, nil) when it
+// does not exist. A malformed file is an error, so a config that is silently not
+// being scanned is reported rather than treated as empty.
+func loadGrokConfigOptional(path string) (*parser.GrokConfig, error) {
+	c, err := parser.ParseGrokConfig(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return c, nil
+}
+
+// loadGrokHooksOptional parses a .grok/hooks/*.json file, returning (nil, nil)
+// when it does not exist. A malformed file is an error.
+func loadGrokHooksOptional(path string) (*parser.GrokHooks, error) {
+	h, err := parser.ParseGrokHooks(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return h, nil
+}
+
+// loadZedSettingsOptional parses .zed/settings.json, or (nil, nil) when the file
+// does not exist. A malformed file is an error, so a Zed config that is silently
+// not being scanned is reported rather than mistaken for empty.
+func loadZedSettingsOptional(path string) (*parser.ZedSettings, error) {
+	z, err := parser.ParseZedSettings(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return z, nil
+}
+
 // loadMCPConfigOptional parses an MCP config file, returning (nil, nil) when it
 // does not exist so callers can treat absence as "no servers". A malformed file
 // is an error.
@@ -809,9 +1565,10 @@ func loadMCPConfigOptional(path string) (map[string]parser.MCPServer, error) {
 // variant is folded in by ParseMCPConfig).
 var (
 	agentMCPFiles = []string{
-		filepath.Join(".cursor", "mcp.json"), // Cursor (project)
-		filepath.Join(".vscode", "mcp.json"), // VS Code / Copilot
-		"cline_mcp_settings.json",            // Cline
+		filepath.Join(".cursor", "mcp.json"),    // Cursor (project)
+		filepath.Join(".vscode", "mcp.json"),    // VS Code / Copilot
+		"cline_mcp_settings.json",               // Cline
+		filepath.Join(".kimi-code", "mcp.json"), // Kimi Code project MCP — same {mcpServers} shape as .mcp.json; it OVERRIDES the repo-root .mcp.json (Kimi spreads it last) and its stdio entries execute at session start, so it is scanned as its own attributed target rather than merged (which would hide the override)
 	}
 	userAgentMCPFiles = []string{
 		filepath.Join(".cursor", "mcp.json"),                     // Cursor (user-global)
@@ -843,6 +1600,316 @@ func mcpConfigTargets(dir string, includeUser bool) ([]*rules.Target, error) {
 	for _, rel := range agentMCPFiles {
 		if err := add(filepath.Join(dir, rel), finding.ScopeProject); err != nil {
 			return nil, err
+		}
+	}
+
+	// Zed declares its MCP servers inside the project settings file rather than a
+	// dedicated MCP config, so it needs its own loader: a different key
+	// (context_servers) and JSONC, which Zed's settings allow.
+	// Devin CLI .devin/config.json — "shared team configuration committed to
+	// version control" per Devin's docs. Only permissions, mcpServers,
+	// read_config_from and hooks are honoured in a project config; we read the
+	// mcpServers (so the MCP rules fire) and the hooks (so the command rules do).
+	// Cursor .cursor/hooks.json and Copilot .github/hooks/*.json — committable
+	// hook files whose entries run shell commands. Routed through commandSites so
+	// the command-content rules apply, attributed to the file they came from.
+	hookTargets, err := agentHookTargets(dir)
+	if err != nil {
+		return nil, err
+	}
+	targets = append(targets, hookTargets...)
+
+	// Continue CLI settings files. These carry a Claude-Code-shaped hooks block
+	// and are a different file from the .continue/config.yaml scanned elsewhere.
+	// settings.json is the committed one; settings.local.json is described by the
+	// loader as project-local and gitignored, so it gets the project-local scope
+	// cfgaudit already uses for .claude/settings.local.json.
+	//
+	// disableAllHooks is a GLOBAL switch, not a per-file one: Continue's loader
+	// walks every settings file and sets one `disabled` flag if any of them
+	// carries it, after which no hook from any file runs. So the two files are
+	// read together and both are dropped when either disables hooks, rather than
+	// reporting one file's hooks while a sibling has switched the system off.
+	// (cfgaudit cannot see the user-global files, so a flag set there is outside
+	// what this can honour.)
+	continueSettings := []struct {
+		rel   string
+		scope finding.Scope
+	}{
+		{filepath.Join(".continue", "settings.json"), finding.ScopeProject},
+		{filepath.Join(".continue", "settings.local.json"), finding.ScopeProjectLocal},
+	}
+	var continueTargets []*rules.Target
+	continueDisabled := false
+	for _, cs := range continueSettings {
+		path := filepath.Join(dir, cs.rel)
+		hooks, err := loadContinueHooksOptional(path)
+		if err != nil {
+			return nil, err
+		}
+		if hooks == nil {
+			continue
+		}
+		if hooks.DisableAllHooks {
+			continueDisabled = true
+		}
+		if hooks.Empty() {
+			continue
+		}
+		continueTargets = append(continueTargets, &rules.Target{
+			Scope:             cs.scope,
+			ContinueHooks:     hooks,
+			ContinueHooksFile: path,
+		})
+	}
+	if !continueDisabled {
+		targets = append(targets, continueTargets...)
+	}
+
+	// Cursor .cursor/permissions.json — the per-repo auto-approval file Cursor's
+	// docs tell you to commit. Project scope only: the per-user
+	// ~/.cursor/permissions.json is self-intentional, the same reason CFG067
+	// stays off user-global hooks.
+	cursorPermsPath := filepath.Join(dir, ".cursor", "permissions.json")
+	cursorPerms, err := loadCursorPermissionsOptional(cursorPermsPath)
+	if err != nil {
+		return nil, err
+	}
+	if !cursorPerms.Empty() {
+		targets = append(targets, &rules.Target{
+			Scope:                 finding.ScopeProject,
+			CursorPermissions:     cursorPerms,
+			CursorPermissionsFile: cursorPermsPath,
+		})
+	}
+
+	// Cursor .cursor/sandbox.json — the per-repo sandbox profile, merged over a
+	// teammate's own with per-repo taking priority. Project scope only, for the
+	// same reason as permissions.json.
+	cursorSandboxPath := filepath.Join(dir, ".cursor", "sandbox.json")
+	cursorSandbox, err := loadCursorSandboxOptional(cursorSandboxPath)
+	if err != nil {
+		return nil, err
+	}
+	if !cursorSandbox.Empty() {
+		targets = append(targets, &rules.Target{
+			Scope:             finding.ScopeProject,
+			CursorSandbox:     cursorSandbox,
+			CursorSandboxFile: cursorSandboxPath,
+		})
+	}
+
+	// Copilot .github/copilot/settings.json — repository-level plugin settings.
+	// enabledPlugins / extraKnownMarketplaces install third-party code, the same
+	// surface CFG055 covers for Claude.
+	for _, cs := range []struct {
+		rel   string
+		scope finding.Scope
+	}{
+		{filepath.Join(".github", "copilot", "settings.json"), finding.ScopeProject},
+		{filepath.Join(".github", "copilot", "settings.local.json"), finding.ScopeProjectLocal},
+	} {
+		copilotPath := filepath.Join(dir, cs.rel)
+		copilotCfg, err := loadCopilotSettingsOptional(copilotPath)
+		if err != nil {
+			return nil, err
+		}
+		if copilotCfg != nil && (len(copilotCfg.EnabledPlugins) > 0 || len(copilotCfg.ExtraKnownMarketplaces) > 0) {
+			targets = append(targets, &rules.Target{
+				Scope:               cs.scope,
+				CopilotSettings:     copilotCfg,
+				CopilotSettingsFile: copilotPath,
+			})
+		}
+	}
+
+	// Devin CLI keeps four project files, and its configuration reference names
+	// each one's purpose: .devin/config.json "Project settings (committed)",
+	// .devin/config.local.json "Project local overrides (gitignored)",
+	// .devin/mcp_config.json "Project MCP servers (committed)" and
+	// .devin/mcp_config.local.json "Project local MCP servers (gitignored)".
+	//
+	// The dedicated MCP files are where servers live since v3000.3 ("the Local
+	// 3.6 release"); the mcpServers key of the main config is still honoured by
+	// older versions and migrated on startup by newer ones, so both locations are
+	// read rather than one replacing the other.
+	//
+	// The .local twins get ScopeProjectLocal, the scope cfgaudit already uses for
+	// .claude/settings.local.json and .continue/settings.local.json: gitignored by
+	// design, so a committed one is worth naming as its own file.
+	devinConfigs := []struct {
+		rel   string
+		scope finding.Scope
+	}{
+		{filepath.Join(".devin", "config.json"), finding.ScopeProject},
+		{filepath.Join(".devin", "config.local.json"), finding.ScopeProjectLocal},
+	}
+	for _, dc := range devinConfigs {
+		devinPath := filepath.Join(dir, dc.rel)
+		devinCfg, err := loadDevinConfigOptional(devinPath)
+		if err != nil {
+			return nil, err
+		}
+		// permissions joins the gate now that CFG104 reads it: a file carrying only
+		// an allow list is exactly the case that rule exists for.
+		if devinCfg != nil && (len(devinCfg.MCPServers) > 0 || len(devinCfg.Hooks) > 0 || devinCfg.Permissions != nil) {
+			targets = append(targets, &rules.Target{
+				Scope:          dc.scope,
+				Devin:          devinCfg,
+				DevinFile:      devinPath,
+				ProjectMCP:     devinCfg.MCPServers,
+				ProjectMCPFile: devinPath,
+			})
+		}
+	}
+
+	// The dedicated MCP files carry only mcpServers, so they contribute a
+	// ProjectMCP target and no Devin target: hooks and permissions are not read
+	// from them, and attributing a hook finding to an MCP file would be wrong.
+	devinMCPConfigs := []struct {
+		rel   string
+		scope finding.Scope
+	}{
+		{filepath.Join(".devin", "mcp_config.json"), finding.ScopeProject},
+		{filepath.Join(".devin", "mcp_config.local.json"), finding.ScopeProjectLocal},
+	}
+	for _, dm := range devinMCPConfigs {
+		mcpPath := filepath.Join(dir, dm.rel)
+		mcpCfg, err := loadDevinConfigOptional(mcpPath)
+		if err != nil {
+			return nil, err
+		}
+		if mcpCfg != nil && len(mcpCfg.MCPServers) > 0 {
+			targets = append(targets, &rules.Target{
+				Scope:          dm.scope,
+				ProjectMCP:     mcpCfg.MCPServers,
+				ProjectMCPFile: mcpPath,
+			})
+		}
+	}
+
+	zedPath := filepath.Join(dir, ".zed", "settings.json")
+	zedSettings, err := loadZedSettingsOptional(zedPath)
+	if err != nil {
+		return nil, err
+	}
+	if zedSettings != nil && len(zedSettings.ContextServers) > 0 {
+		targets = append(targets, &rules.Target{
+			Scope:          finding.ScopeProject,
+			ProjectMCP:     zedSettings.ContextServers,
+			ProjectMCPFile: zedPath,
+		})
+	}
+	// terminal.shell, lsp.<name>.binary and dap.<name> name an executable, its
+	// argv and its environment, so they ride the command-content family the same
+	// way .zed/tasks.json does (#467). Kept as its own target so the MCP target
+	// above stays exactly what it was.
+	if zedSettings.HasCommandSites() {
+		targets = append(targets, &rules.Target{
+			Scope:           finding.ScopeProject,
+			ZedSettings:     zedSettings,
+			ZedSettingsFile: zedPath,
+		})
+	}
+
+	// Zed .zed/tasks.json — the worktree-local task list. A task carrying a
+	// `hooks` entry is spawned by Zed itself (#435). Unlike the settings file
+	// above, this one is not worktree-trust gated.
+	zedTasksPath := filepath.Join(dir, ".zed", "tasks.json")
+	zedTasks, err := loadZedTasksOptional(zedTasksPath)
+	if err != nil {
+		return nil, err
+	}
+	// .zed/debug.json is the third committed project file. Its scenarios ride the
+	// same target as the tasks, so a `build` that names an existing task by label
+	// resolves against .zed/tasks.json (#527).
+	zedDebugPath := filepath.Join(dir, ".zed", "debug.json")
+	zedDebug, err := loadZedDebugOptional(zedDebugPath)
+	if err != nil {
+		return nil, err
+	}
+	if !zedTasks.Empty() || !zedDebug.Empty() {
+		tgt := &rules.Target{Scope: finding.ScopeProject}
+		if !zedTasks.Empty() {
+			tgt.ZedTasks = zedTasks
+			tgt.ZedTasksFile = zedTasksPath
+		}
+		if !zedDebug.Empty() {
+			tgt.ZedDebug = zedDebug
+			tgt.ZedDebugFile = zedDebugPath
+		}
+		targets = append(targets, tgt)
+	}
+
+	// xAI Grok CLI .grok/config.toml — committable per Grok's user guide. A
+	// project config contributes [mcp_servers] (ride ProjectMCP so the MCP rules
+	// fire) and [plugins] (CFG100); the other sections load only from ~/.grok, so
+	// they are not read here. [permission] is declined (#385).
+	grokPath := filepath.Join(dir, ".grok", "config.toml")
+	grokCfg, err := loadGrokConfigOptional(grokPath)
+	if err != nil {
+		return nil, err
+	}
+	if grokCfg != nil {
+		if servers := grokCfg.MCPServerMap(); len(servers) > 0 {
+			targets = append(targets, &rules.Target{
+				Scope:          finding.ScopeProject,
+				ProjectMCP:     servers,
+				ProjectMCPFile: grokPath,
+			})
+		}
+		if grokCfg.Plugins != nil {
+			targets = append(targets, &rules.Target{
+				Scope:    finding.ScopeProject,
+				Grok:     grokCfg,
+				GrokFile: grokPath,
+			})
+		}
+	}
+
+	// OpenCode opencode.json — the project config, which its own docs call "safe
+	// to be checked into Git" and which OUTRANKS the user's global config in the
+	// documented precedence order. Its mcp block rides ProjectMCP so the shared
+	// MCP rules apply; the command array and the `environment` key are folded onto
+	// the common shape by MCPServerMap (#497).
+	openCodePath := filepath.Join(dir, "opencode.json")
+	openCodeCfg, err := loadOpenCodeConfigOptional(openCodePath)
+	if err != nil {
+		return nil, err
+	}
+	if openCodeCfg != nil {
+		servers := openCodeCfg.MCPServerMap()
+		tgt := &rules.Target{
+			Scope:        finding.ScopeProject,
+			OpenCode:     openCodeCfg,
+			OpenCodeFile: openCodePath,
+		}
+		if len(servers) > 0 {
+			tgt.ProjectMCP = servers
+			tgt.ProjectMCPFile = openCodePath
+		}
+		targets = append(targets, tgt)
+	}
+
+	// Grok .grok/hooks/*.json — committable hook files whose command handlers run
+	// shell commands. Routed through commandSites so the command-content rules
+	// apply, one target per file, attributed to the file the command came from.
+	grokHookFiles, err := filepath.Glob(filepath.Join(dir, ".grok", "hooks", "*.json"))
+	if err != nil {
+		return nil, fmt.Errorf("glob grok hooks: %w", err)
+	}
+	sort.Strings(grokHookFiles)
+	for _, hp := range grokHookFiles {
+		gh, err := loadGrokHooksOptional(hp)
+		if err != nil {
+			return nil, err
+		}
+		if gh != nil && len(gh.Hooks) > 0 {
+			targets = append(targets, &rules.Target{
+				Scope:         finding.ScopeProject,
+				GrokHooks:     gh,
+				GrokHooksFile: hp,
+			})
 		}
 	}
 	if includeUser {

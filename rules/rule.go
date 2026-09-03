@@ -39,6 +39,24 @@ type Target struct {
 	ProjectMCP     map[string]parser.MCPServer
 	ProjectMCPFile string
 
+	// SkillCollisions groups the SKILL.md files under one skills root by a name
+	// more than one of them claims, and SkillCollisionRoot is that root.
+	//
+	// Measured against Copilot CLI 1.0.80: two .github/skills/<dir>/SKILL.md
+	// declaring the same frontmatter name produce exactly one listed skill. The
+	// alphabetically first directory wins; the other is dropped with no warning
+	// and no listing. Read by CFG102.
+	SkillCollisions    map[string][]parser.SkillFileEntry
+	SkillCollisionRoot string
+
+	// Marketplace holds a parsed .claude-plugin/marketplace.json, the manifest
+	// declaring where each published plugin's code is fetched from. Author-side
+	// coverage, like the plugin manifests it sits next to: the file is committed
+	// and describes what gets installed on other people's machines. Nil when
+	// absent; MarketplaceFile is its path.
+	Marketplace     *parser.Marketplace
+	MarketplaceFile string
+
 	// Instruction* carry the raw text and path of an agent instruction file loaded
 	// for this scope — Claude Code's CLAUDE.md, or another agent's equivalent
 	// (.cursorrules, .windsurfrules, AGENTS.md, .github/copilot-instructions.md).
@@ -69,12 +87,167 @@ type Target struct {
 	Gemini     *parser.GeminiSettings
 	GeminiFile string
 
+	// Qwen holds a parsed qwen-code settings.json (.qwen/settings.json or
+	// ~/.qwen/settings.json). Its tools.approvalMode / tools.autoAccept drive
+	// CFG091, and its mcpServers ride ProjectMCP so the MCP rules apply. Nil when
+	// absent; QwenFile is its path, used to attribute the qwen-specific findings.
+	Qwen     *parser.QwenSettings
+	QwenFile string
+
 	// Codex holds a parsed OpenAI Codex CLI config.toml (~/.codex/config.toml).
 	// approval_policy / sandbox_mode drive CFG063/CFG064, and its [mcp_servers]
 	// ride ProjectMCP so the MCP rules apply. Nil when absent; CodexFile is its
 	// path, used to attribute the Codex-specific findings.
 	Codex     *parser.CodexConfig
 	CodexFile string
+
+	// OpenCode holds a parsed OpenCode opencode.json, the project config its own
+	// docs call "safe to be checked into Git" and which outranks the user's
+	// global config. Its mcp block rides ProjectMCP; this field carries the rest,
+	// so its lsp/formatter/shell commands become command sites and its agent
+	// prompts and command templates become instruction sources (#525). Nil when
+	// absent; OpenCodeFile is the path it was read from.
+	OpenCode     *parser.OpenCodeConfig
+	OpenCodeFile string
+
+	// Devin holds a parsed Devin CLI project config — .devin/config.json,
+	// committable "shared team configuration" per Devin's docs, or its gitignored
+	// twin .devin/config.local.json. Its mcpServers ride ProjectMCP so the MCP
+	// rules apply, and its hooks become command sites. Its permissions are decoded
+	// but no rule reads them yet, so a committed allow list produces no finding
+	// (#536). The dedicated .devin/mcp_config*.json files never set this field:
+	// they carry servers only, and reach the rules through ProjectMCP.
+	// Nil when absent; DevinFile
+	// is its path, used to attribute the findings.
+	Devin     *parser.DevinConfig
+	DevinFile string
+
+	// AgentHooks holds a parsed Cursor .cursor/hooks.json or Copilot
+	// .github/hooks/*.json. Both are committable by design and run shell
+	// commands, so their entries become command sites. Nil when absent;
+	// AgentHooksFile is its path and AgentHooksKind names the agent ("Cursor" /
+	// "Copilot") so a finding says which format it came from.
+	AgentHooks     *parser.AgentHooks
+	AgentHooksFile string
+	AgentHooksKind string
+
+	// CursorPermissions holds a parsed Cursor .cursor/permissions.json (Cursor
+	// 2.5+). Cursor's docs tell you to commit the per-repo file, and it is
+	// concatenated with — not overridden by — a teammate's own file, so a
+	// committed allowlist entry removes the approval prompt for everyone
+	// (CFG093) and committed autoRun instructions steer the auto-approval
+	// classifier (CFG094). Nil when absent; CursorPermissionsFile is its path,
+	// used to attribute findings.
+	CursorPermissions     *parser.CursorPermissions
+	CursorPermissionsFile string
+
+	// GeminiRemote holds the remote-agent fields of a .gemini/agents/*.md
+	// frontmatter — agent_card_url, agent_card_json and auth (#453). Set on the
+	// instruction target for that file, so findings attribute to InstructionFile.
+	// Nil for an ordinary local agent.
+	GeminiRemote *parser.GeminiRemoteAgent
+
+	// ZedTasks holds a parsed Zed .zed/tasks.json (#435). A task carrying a
+	// `hooks` entry is spawned by Zed itself with no approval prompt, so its
+	// trigger is CFG047's class and its command text is a command site.
+	//
+	// Notably this file is NOT worktree-trust gated the way .zed/settings.json
+	// is: SettingsObserver applies the Settings arm only when `can_trust_worktree`
+	// holds, while the Tasks arm calls update_user_tasks unconditionally
+	// (crates/project/src/project_settings.rs). Nil when absent; ZedTasksFile is
+	// its path.
+	ZedTasks     *parser.ZedTasks
+	ZedTasksFile string
+
+	// ZedDebug holds a parsed Zed .zed/debug.json, the third committed project
+	// file next to settings.json and tasks.json (#527). Only its `build` field is
+	// a command site: it runs "before the debugger starts", so pressing Debug on
+	// a configuration runs a command the configuration's label does not describe.
+	// Carried on the same target as ZedTasks so a `build` naming an existing task
+	// by label can be resolved against that file.
+	ZedDebug     *parser.ZedDebug
+	ZedDebugFile string
+
+	// ZedSettings holds the command-bearing half of a parsed .zed/settings.json
+	// (#467): terminal.shell, lsp.<name>.binary and dap.<name>, each naming an
+	// executable with its argv and environment. Its context_servers ride
+	// ProjectMCP on a separate target.
+	//
+	// Unlike .zed/tasks.json this file IS worktree-trust gated, so these sites are
+	// not zero-click and the findings must not imply otherwise. It is reported
+	// anyway on the same footing as context_servers, which cfgaudit already reads
+	// from this file: trust is one prompt covering the whole worktree, granted for
+	// any Zed functionality at all, not consent to a specific binary.
+	ZedSettings     *parser.ZedSettings
+	ZedSettingsFile string
+
+	// ContinueHooks holds the hooks block of a Continue CLI settings file
+	// (.continue/settings.json or .continue/settings.local.json, #433) — a
+	// different file from the .continue/config.yaml carried by Continue below.
+	// Same event → matcher groups → handlers shape as Claude Code's, with no
+	// trust gate in Continue's hook path, so a committed SessionStart command
+	// hook is zero-click (CFG086), the command text is a command site, an http
+	// handler is a declared outbound channel (CFG088), and a prompt/agent
+	// handler's text is trusted instruction content. Nil when absent;
+	// ContinueHooksFile is its path.
+	ContinueHooks     *parser.ContinueHooks
+	ContinueHooksFile string
+
+	// CodexHooks holds the lifecycle hooks declared in a Codex .codex/hooks.json
+	// or the inline [hooks] table of a .codex/config.toml (#431). Their command
+	// handlers become command sites so the command-content family judges the
+	// shell they would run.
+	//
+	// The trigger is NOT modelled: Codex gates every non-managed hook behind a
+	// per-hook, content-hash-pinned trust decision that only the user layer can
+	// record, so a committed hook is discovered and listed for review but does
+	// not run until the user trusts that exact command. That is why CFG086
+	// (zero-click) and CFG087 (auto-approve) are deliberately not extended here.
+	// Nil when absent; CodexHooksFile is the file the hooks came from.
+	CodexHooks     *parser.CodexHooks
+	CodexHooksFile string
+
+	// CursorSandbox holds a parsed Cursor .cursor/sandbox.json (Cursor 2.5+).
+	// Cursor merges the per-repo file over a teammate's own with "per-repo
+	// settings taking priority", so a committed file can disable the sandbox,
+	// invert the network posture or widen the writable filesystem for everyone
+	// who opens the repo (CFG095). Nil when absent; CursorSandboxFile is its
+	// path, used to attribute findings and to derive the workspace root.
+	CursorSandbox     *parser.CursorSandbox
+	CursorSandboxFile string
+
+	// SubagentHooks holds the nested `hooks:` block decoded from a Claude Code
+	// subagent definition's frontmatter (.claude/agents/*.md, #428) — the same
+	// event → matcher groups → {type, command} schema as settings.json hooks. The
+	// commands are committed and run on whoever uses the subagent, so they become
+	// command sites. The inline `mcpServers:` block from the same frontmatter
+	// rides ProjectMCP instead, so the MCP rules apply to it unchanged. Nil when
+	// absent; SubagentHooksFile is the agent file's path, used to attribute
+	// findings.
+	SubagentHooks     map[string][]parser.HookGroup
+	SubagentHooksFile string
+
+	// CopilotSettings holds a parsed GitHub Copilot repository-level
+	// .github/copilot/settings.json. Its enabledPlugins / extraKnownMarketplaces
+	// auto-install third-party plugin code, the same surface CFG055 covers for
+	// Claude (CFG089). Nil when absent; CopilotSettingsFile is its path, used to
+	// attribute findings.
+	CopilotSettings     *parser.CopilotSettings
+	CopilotSettingsFile string
+
+	// Grok holds a parsed xAI Grok CLI .grok/config.toml. Only the two tables a
+	// project config may contribute and that carry a supply chain are modelled:
+	// [mcp_servers] rides ProjectMCP on a separate target, and [plugins] is read
+	// here for CFG100. Nil when absent; GrokFile is its path.
+	Grok     *parser.GrokConfig
+	GrokFile string
+
+	// GrokHooks holds a parsed xAI Grok CLI .grok/hooks/*.json file. Grok's hook
+	// files are committable and run shell commands, so their command handlers
+	// become command sites (the command-content family). The zero-click trigger
+	// is a separate rule (#387). Nil when absent; GrokHooksFile is its path.
+	GrokHooks     *parser.GrokHooks
+	GrokHooksFile string
 
 	// Continue holds a parsed Continue config.yaml (.continue/config.yaml or
 	// ~/.continue/config.yaml). Its mcpServers list rides ProjectMCP so the MCP
