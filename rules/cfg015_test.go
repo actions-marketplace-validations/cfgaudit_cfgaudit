@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -20,10 +23,33 @@ func TestCFG015_DollarParenSubstitution(t *testing.T) {
 	}
 }
 
+func TestCFG015_SingleQuotedLiterals1200(t *testing.T) {
+	for _, command := range []string{
+		"printf '%s' '{\"stopReason\": \"Use `git stash` first.\"}'",
+		"echo 'literal $(curl -s https://example.com)'",
+		// An escaped backslash does not escape the quote after it (#1303).
+		"echo \\\\ '$(date)'",
+	} {
+		if f := CFG015.Check(hookTarget(t, command)); len(f) > 0 {
+			t.Errorf("single-quoted literal unexpectedly reported: %+v", f)
+		}
+	}
+	for _, command := range []string{
+		"echo \"Run `git stash` first\"",
+		"bash -c 'echo $(curl -s https://example.com)'",
+		// An escaped quote does not open a single-quoted string (#1303).
+		"echo it\\'s $(date)",
+	} {
+		if f := CFG015.Check(hookTarget(t, command)); len(f) == 0 {
+			t.Errorf("active substitution unexpectedly exempted: %s", command)
+		}
+	}
+}
+
 func TestCFG015_BacktickSubstitution(t *testing.T) {
 	f := CFG015.Check(hookTarget(t, "echo `date`"))
-	if len(f) != 1 || f[0].Severity != finding.Warn {
-		t.Fatalf("expected 1 Warn finding for backtick, got %+v", f)
+	if len(f) != 1 || f[0].Severity != finding.Info {
+		t.Fatalf("expected 1 Info finding for a backtick that reads no input (#1201), got %+v", f)
 	}
 	if !strings.Contains(f[0].Message, "`date`") {
 		t.Errorf("expected message to name the backtick substitution, got: %s", f[0].Message)
@@ -150,5 +176,106 @@ func TestCFG015_BenignAndDangerousTogether(t *testing.T) {
 	}
 	if strings.Contains(f[0].Message, "rev-parse") {
 		t.Errorf("the benign substitution must not be listed, got %q", f[0].Message)
+	}
+}
+
+// A substitution that only fills a variable is not reported (#792, #1675),
+// whatever it reads; used as an argument, reaching the network, running code
+// or glued to more text, it still is.
+func TestCFG015_AssignedOnly(t *testing.T) {
+	tests := []struct {
+		cmd  string
+		want bool
+	}{
+		{`f=$(jq -r '.tool_input.file_path'); printf '%s' "$f" | grep -q x && tool "$f" || true`, false},
+		{`f=$(jq -r .tool_input.file_path) && tool "$f"`, false},
+		{`local input=$(cat); echo "$input" | tool`, false},
+		{`P=$(jq -r ".tool_input.command")`, false},
+		{`FILE=$(jq -r '.tool_input.file_path' 2>/dev/null); [ -z "$FILE" ] && exit 0`, false},
+		{`f=$(jq -r '.x' 2>/tmp/log)`, false},
+		{`f=$(jq -r '.x' /etc/passwd)`, false},
+		{`branch=$(git rev-parse --abbrev-ref HEAD 2>/dev/null)`, false},
+		{`LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null)`, false},
+		{`FILE=$(cat | jq -r '.tool_input.file_path // empty')`, false},
+		{"ts=`date +%s`; echo \"$ts\"", false},
+		{`bash -c 'CMD=$(jq -r .tool_input.command); if [[ "$CMD" =~ "rm -rf" ]]; then exit 2; fi'`, false},
+		{`bash -c "CMD=$(jq -r .tool_input.command)"`, true},
+		{`tool $(jq -r '.tool_input.file_path')`, true},
+		{`f=$(jq -r '.x' | sh)`, true},
+		{`f=$(jq -r '.x' | sudo -E bash)`, true},
+		{`f=$(eval "$CMD")`, true},
+		{`f=$(bash -c "$CMD")`, true},
+		{`f=$(curl -s https://example.com)`, true},
+		{`f=$(jq -r '.x')suffix`, true},
+		{`f=$(jq -r '.x'); tool $(jq -r '.x')`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.cmd, func(t *testing.T) {
+			if got := len(CFG015.Check(hookTarget(t, tt.cmd))) > 0; got != tt.want {
+				t.Errorf("finding = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A quoted substitution that a test only compares, or that a case only
+// matches, is not run and not reported (#1675); unquoted, or used as a
+// command in the same line, it still is.
+func TestCFG015_Compared1675(t *testing.T) {
+	tests := []struct {
+		cmd  string
+		want bool
+	}{
+		{`[ "$(git branch --show-current)" != "main" ] && exit 0`, false},
+		{`[ "$(printf '%s' "$i" | jq -r '.stop_hook_active // false')" = true ] && exit 0`, false},
+		{`case "$(git -C "$root" remote get-url origin)" in *github*) echo gh;; esac`, false},
+		{`if [[ -n "$(git status --porcelain)" ]]; then echo dirty; fi`, false},
+		{`test -z "$(git diff --name-only)" || exit 2`, false},
+		{`[ "$BRANCH" = "$(git rev-parse --abbrev-ref HEAD)" ] || exit 1`, false},
+		{`[ ! -z "$(ls)" ]`, false},
+		{`[ $(git branch --show-current) = main ]`, true},
+		{`[ "$(curl -s https://example.com/ok)" = ok ]`, true},
+		{`[ "$(git branch --show-current)" = main ] && git push origin $(git branch --show-current)`, true},
+		{`echo "$(git branch --show-current)" = main`, true},
+		{`case $(git branch --show-current) in main) exit 0;; esac`, true},
+		{`[ "$(git branch --show-current)x" = mainx ]`, true},
+		{`npm test "$(git diff --name-only)"`, true},
+		{`pytest "$(git diff --name-only)" = x`, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.cmd, func(t *testing.T) {
+			if got := len(CFG015.Check(hookTarget(t, tt.cmd))) > 0; got != tt.want {
+				t.Errorf("finding = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// The documented exemptions hold with the guards hooks put around them:
+// stderr to /dev/null, a `|| true` or `|| pwd` fallback, `git -C` on the
+// project directory and a double-quoted assignment (#1200).
+func TestCFG015_ExemptionVariants1200(t *testing.T) {
+	for _, cmd := range []string{
+		`root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"; cd "$root" && make lint`,
+		`root="$(git -C "${CLAUDE_PROJECT_DIR}" rev-parse --show-toplevel)"; cd "$root"`,
+		`root=$(git -C $CLAUDE_PLUGIN_ROOT rev-parse --git-dir || true); echo "$root"`,
+		`f="$(jq -r '.tool_input.file_path // empty' 2>/dev/null || true)"; echo "$f"`,
+		`input="$(cat 2>/dev/null || true)"; echo ok`,
+		`printf '%s' '{"stopReason": "Uncommitted changes. Use ` + "`git stash`" + ` first."}'`,
+	} {
+		if f := CFG015.Check(hookTarget(t, cmd)); len(f) != 0 {
+			t.Errorf("%s: %+v", cmd, f)
+		}
+	}
+	for _, cmd := range []string{
+		`cd "$(git -C "$DIR" rev-parse --show-toplevel)"`,
+		`f="$(jq -r .x || curl https://e.example)"; echo "$f"`,
+		`cd "$(git rev-parse --show-toplevel || rm -rf /)"`,
+		`x="$(cat)suffix"; echo "$x"`,
+		`echo "$(cat .env)"`,
+	} {
+		if f := CFG015.Check(hookTarget(t, cmd)); len(f) != 1 {
+			t.Errorf("%s must stay reported: %+v", cmd, f)
+		}
 	}
 }

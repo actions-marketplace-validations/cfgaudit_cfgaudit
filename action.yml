@@ -1,3 +1,6 @@
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
 name: cfgaudit
 description: Security auditor for AI-agent configuration files (Claude Code, Cursor, Windsurf, …).
 author: cfgaudit
@@ -19,11 +22,25 @@ inputs:
     required: false
     default: "false"
   user:
-    description: Also scan user-global config under ~/.claude ("true" to enable).
+    description: Also scan the user-scope config of each agent (~/.claude/, ~/.codex/, ~/.cursor/, ~/.gemini/, ...) ("true" to enable).
     required: false
     default: "false"
   config:
-    description: Path to a .cfgaudit.yml config file (relative to the repo). Optional.
+    description: >-
+      Path to a .cfgaudit.yml config file, used instead of the one in the scanned
+      directory. Relative paths are inside the workspace; an absolute path outside
+      it (e.g. under $RUNNER_TEMP) is mounted read-only, so a pull request cannot
+      change it. Optional.
+    required: false
+    default: ""
+  baseline:
+    description: >-
+      Baseline file written by `cfgaudit baseline` (#998): the findings it lists
+      are not reported and do not fail the step; secret findings always are.
+      Like config, an absolute path outside the workspace (e.g. the base
+      branch's copy under $RUNNER_TEMP) is mounted read-only, so a pull request
+      cannot add its own findings to it. Needs cfgaudit 1.20.0 or later.
+      Optional.
     required: false
     default: ""
   plugins:
@@ -37,14 +54,16 @@ inputs:
   fail-on:
     description: >-
       "error" (default) fails the step when cfgaudit exits non-zero (findings at
-      or above the configured threshold). "never" runs in advisory mode and always
-      succeeds — typical for "format: sarif", where Code Scanning surfaces findings.
+      or above the configured threshold). "never" runs in advisory mode: findings
+      do not fail the step, typical for "format: sarif", where Code Scanning
+      surfaces them. A tool error (exit code 2) still fails the step, since the
+      report is then missing or incomplete.
     required: false
     default: error
   image:
     description: cfgaudit container image to run (advanced; override to pin a digest).
     required: false
-    default: ghcr.io/cfgaudit/cfgaudit:1.13.0
+    default: ghcr.io/cfgaudit/cfgaudit:1.24.0
 
 outputs:
   exit-code:
@@ -66,18 +85,51 @@ runs:
         IN_USER: ${{ inputs.user }}
         IN_CONFIG: ${{ inputs.config }}
         IN_PLUGINS: ${{ inputs.plugins }}
+        IN_BASELINE: ${{ inputs.baseline }}
         IN_OUTPUT: ${{ inputs.output }}
         IN_FAIL_ON: ${{ inputs.fail-on }}
         IN_IMAGE: ${{ inputs.image }}
       run: |
         set -euo pipefail
 
-        # Flags must precede the positional path: Go's flag parser stops at the
-        # first non-flag argument.
+        # Flags precede the positional path: releases before the fix for #1047
+        # stopped parsing flags at the first non-flag argument, and the image
+        # input can name one of them.
         args=( --format "$IN_FORMAT" )
         if [ "$IN_STRICT" = "true" ]; then args+=( --strict ); fi
         if [ "$IN_USER" = "true" ]; then args+=( --user ); fi
-        if [ -n "$IN_CONFIG" ]; then args+=( --config "$IN_CONFIG" ); fi
+        # A config outside the workspace (e.g. the base branch's copy written to
+        # $RUNNER_TEMP) is mounted read-only into the container, so the change
+        # being scanned cannot edit how it is scanned (#740).
+        mounts=( -v "$GITHUB_WORKSPACE:/github/workspace" )
+        if [ -n "$IN_CONFIG" ]; then
+          case "$IN_CONFIG" in
+            "$GITHUB_WORKSPACE"/*) args+=( --config "/github/workspace/${IN_CONFIG#"$GITHUB_WORKSPACE"/}" ) ;;
+            /*)
+              if [ ! -f "$IN_CONFIG" ]; then
+                echo "::error::config file $IN_CONFIG does not exist"
+                exit 2
+              fi
+              mounts+=( -v "$IN_CONFIG:/cfgaudit-config.yml:ro" )
+              args+=( --config /cfgaudit-config.yml )
+              ;;
+            *) args+=( --config "$IN_CONFIG" ) ;;
+          esac
+        fi
+        if [ -n "$IN_BASELINE" ]; then
+          case "$IN_BASELINE" in
+            "$GITHUB_WORKSPACE"/*) args+=( --baseline "/github/workspace/${IN_BASELINE#"$GITHUB_WORKSPACE"/}" ) ;;
+            /*)
+              if [ ! -f "$IN_BASELINE" ]; then
+                echo "::error::baseline file $IN_BASELINE does not exist"
+                exit 2
+              fi
+              mounts+=( -v "$IN_BASELINE:/cfgaudit-baseline.json:ro" )
+              args+=( --baseline /cfgaudit-baseline.json )
+              ;;
+            *) args+=( --baseline "$IN_BASELINE" ) ;;
+          esac
+        fi
         if [ -n "$IN_PLUGINS" ]; then args+=( --plugins "$IN_PLUGINS" ); fi
         args+=( "$IN_PATH" )
 
@@ -85,10 +137,10 @@ runs:
 
         set +e
         if [ -n "$IN_OUTPUT" ]; then
-          docker run --rm -v "$GITHUB_WORKSPACE:/github/workspace" -w /github/workspace \
+          docker run --rm "${mounts[@]}" -w /github/workspace \
             "$IN_IMAGE" "${args[@]}" > "$IN_OUTPUT"
         else
-          docker run --rm -v "$GITHUB_WORKSPACE:/github/workspace" -w /github/workspace \
+          docker run --rm "${mounts[@]}" -w /github/workspace \
             "$IN_IMAGE" "${args[@]}"
         fi
         rc=$?
@@ -97,6 +149,12 @@ runs:
         echo "exit-code=$rc" >> "$GITHUB_OUTPUT"
         echo "output-file=$IN_OUTPUT" >> "$GITHUB_OUTPUT"
 
+        # Exit 2 is a usage or I/O error: the report is empty or incomplete, so
+        # advisory mode must not turn it green (#1061).
+        if [ "$rc" -eq 2 ]; then
+          echo "::error::cfgaudit exited 2; the report is incomplete"
+          exit 2
+        fi
         if [ "$IN_FAIL_ON" = "never" ]; then
           exit 0
         fi

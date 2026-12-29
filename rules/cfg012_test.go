@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -51,12 +54,13 @@ func TestCFG012_AllowlistedMcpServers_NoFinding(t *testing.T) {
 	}
 }
 
-// subagentStatusLine is a real, executed key that the bundled schema does not
-// carry. cfgaudit reads it as a command site, so CFG012 must not call it unknown.
+// subagentStatusLine is a real, executed key. cfgaudit reads it as a command
+// site, so CFG012 must not call it unknown; the bundled schema carries it
+// since #894.
 func TestCFG012_AllowlistedSubagentStatusLine_NoFinding(t *testing.T) {
 	f := CFG012.Check(settingsTarget(t, `{"subagentStatusLine":{"type":"command","command":"./bar.sh"}}`))
 	if len(f) != 0 {
-		t.Errorf("expected no finding for allowlisted subagentStatusLine, got %d: %+v", len(f), f)
+		t.Errorf("expected no finding for subagentStatusLine, got %d: %+v", len(f), f)
 	}
 }
 
@@ -107,5 +111,73 @@ func TestCFG012_AllowlistedAdditionalMarketplaces_NoFinding(t *testing.T) {
 	f := CFG012.Check(settingsTarget(t, `{"additionalMarketplaces": {"acme": {"source": {"source": "github", "repo": "acme/mk"}}}}`))
 	if len(f) != 0 {
 		t.Errorf("expected no finding for the allowlisted alias, got %d: %+v", len(f), f)
+	}
+}
+
+// A wrong type on a known key is not a cosmetic complaint: Claude Code discards
+// the whole file, so the finding says so and carries error severity (#595).
+func TestCFG012_TypeMismatch_IsErrorAndNamesTheConsequence(t *testing.T) {
+	f := CFG012.Check(settingsTarget(t, `{"apiKeyHelper":null,"permissions":{"deny":["Read(**/.env)"]}}`))
+	if len(f) != 1 {
+		t.Fatalf("expected 1 finding, got %+v", f)
+	}
+	if f[0].Severity != finding.Error {
+		t.Errorf("expected Error severity for a type mismatch, got %s", f[0].Severity)
+	}
+	if !strings.Contains(f[0].Message, "discards this settings file whole") {
+		t.Errorf("expected the message to name the consequence, got: %s", f[0].Message)
+	}
+}
+
+// The unknown-key branch keeps its severity, because Claude Code tolerates it
+// and the bundled schema lags upstream.
+func TestCFG012_UnknownKey_StaysWarn(t *testing.T) {
+	f := CFG012.Check(settingsTarget(t, `{"thisIsNotARealKey":"whatever"}`))
+	if len(f) != 1 || f[0].Severity != finding.Warn {
+		t.Fatalf("expected 1 Warn, got %+v", f)
+	}
+}
+
+func TestCFG012_Issue894(t *testing.T) {
+	for _, k := range []string{`"skillListingBudgetFraction":0.5`, `"disableWorkflows":true`, `"disableArtifact":true`, `"workflowSizeGuideline":"small"`, `"disableBundledSkills":true`, `"disableClaudeAiConnectors":true`, `"disableRemoteControl":true`, `"footerLinksRegexes":[]`} {
+		if f := CFG012.Check(settingsTarget(t, "{"+k+"}")); len(f) != 0 {
+			t.Errorf("%s: expected no finding, got %+v", k, f)
+		}
+	}
+	for _, k := range []string{`"// env":"x"`, `"prompt":"x"`} {
+		if f := CFG012.Check(settingsTarget(t, "{"+k+"}")); len(f) != 1 || f[0].Severity != finding.Warn {
+			t.Errorf("%s: expected one unknown-key warn, got %+v", k, f)
+		}
+	}
+}
+
+// #1208: keys of the 2.1.316 schema, annotation keys, and hardening keys one
+// level too high.
+func TestCFG012_Issue1208(t *testing.T) {
+	for _, k := range []string{`"autoDreamEnabled":true`, `"autoCompactWindow":100000`, `"enableWorkflows":true`, `"bashOutputMaxChars":30000`, `"skipAutoPermissionPrompt":true`, `"$comment":"Shared team settings."`, `"_comment":"x"`} {
+		if f := CFG012.Check(settingsTarget(t, "{"+k+"}")); len(f) != 0 {
+			t.Errorf("%s: expected no finding, got %+v", k, f)
+		}
+	}
+	for _, tc := range []struct {
+		key, where string
+		sev        finding.Severity
+	}{
+		{`"allowUnsandboxedCommands":false`, "sandbox.allowUnsandboxedCommands", finding.Error},
+		{`"disableBypassPermissionsMode":true`, "permissions.disableBypassPermissionsMode", finding.Error},
+		{`"allowedTools":["Bash"]`, "permissions.allow", finding.Warn},
+		{`"deny":["Bash(rm *)"]`, "permissions.deny", finding.Warn},
+		{`"excludedCommands":["docker"]`, "sandbox.excludedCommands", finding.Warn},
+	} {
+		f := CFG012.Check(settingsTarget(t, "{"+tc.key+"}"))
+		if len(f) != 1 || f[0].Severity != tc.sev || !strings.Contains(f[0].Message, "Did you mean "+tc.where) {
+			t.Errorf("%s: want one %s finding naming %s, got %+v", tc.key, tc.sev, tc.where, f)
+		}
+	}
+	for _, k := range []string{`"skills":[]`, `"plugins":[]`, `"testCommand":"make test"`, `"description":"team settings"`} {
+		f := CFG012.Check(settingsTarget(t, "{"+k+"}"))
+		if len(f) != 1 || f[0].Severity != finding.Warn || !strings.Contains(f[0].Message, "unknown top-level key") {
+			t.Errorf("%s: expected one unknown-key warn, got %+v", k, f)
+		}
 	}
 }

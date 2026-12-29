@@ -1,11 +1,15 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package parser
 
 import (
 	"fmt"
-	"os"
+	"github.com/cfgaudit/cfgaudit/internal/scanroot"
 	"strconv"
 	"strings"
 
+	"github.com/cfgaudit/cfgaudit/internal/safeyaml"
 	"gopkg.in/yaml.v3"
 )
 
@@ -145,12 +149,12 @@ func (c *ContinueConfig) MCPServerMap() map[string]MCPServer {
 
 // ParseContinueConfig reads and decodes a Continue config.yaml file.
 func ParseContinueConfig(path string) (*ContinueConfig, error) {
-	data, err := os.ReadFile(path) // #nosec G304 -- path is resolved by the CLI from a user-supplied directory
+	data, err := scanroot.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 	var c ContinueConfig
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	if err := safeyaml.Unmarshal(data, &c); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return &c, nil

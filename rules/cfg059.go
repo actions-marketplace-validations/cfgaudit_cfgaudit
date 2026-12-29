@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -25,25 +28,19 @@ func (r *cfg059) ID() string { return "CFG059" }
 // never flagged; a homoglyph substitution (0→o, 1→l, …) that folds onto an
 // official identifier, or a single-character edit, is an error; a two-character
 // edit or an official server name carried under a non-official npm scope is a
-// warning. Residual false positives are suppressible via .cfgaudit-ignore.
+// warning. Residual false positives can be excluded with exclude-paths in .cfgaudit.yml.
 func (r *cfg059) Check(t *Target) []finding.Finding {
 	var findings []finding.Finding
 	for _, ref := range t.mcpServerRefs() {
-		runner := filepath.Base(ref.Server.Command)
-		if npmPackageRunners[runner] {
-			spec := mcpPackageArg(runner, ref.Server.Args)
-			if spec != "" && !isPathLikeArg(spec) {
-				if m := bestPackageSquat(spec); m != nil {
-					findings = append(findings, finding.Finding{
-						RuleID:   "CFG059",
-						Severity: m.severity,
-						File:     ref.File,
-						Message: "mcpServers." + ref.Name + " package \"" + npmPackageName(spec) + "\" is suspiciously similar to the official \"" + m.official +
-							"\" (" + m.reason + ") — a typosquatted MCP package runs arbitrary code on server start. Verify the exact package name; suppress via .cfgaudit-ignore if intentional",
-					})
-					continue // one finding per server
-				}
-			}
+		if spec, m := mcpPackageSquat(ref.Server.Command, ref.Server.Args); m != nil {
+			findings = append(findings, finding.Finding{
+				RuleID:   "CFG059",
+				Severity: m.severity,
+				File:     ref.File,
+				Message: "mcpServers." + ref.Name + " package \"" + npmPackageName(spec) + "\" is suspiciously similar to the official \"" + m.official +
+					"\" (" + m.reason + ") — a typosquatted MCP package runs arbitrary code on server start. Verify the exact package name; if it is intentional, exclude the file with exclude-paths in .cfgaudit.yml",
+			})
+			continue // one finding per server
 		}
 
 		host := strings.TrimSpace(endpointHost(ref.Server.URL))
@@ -54,7 +51,7 @@ func (r *cfg059) Check(t *Target) []finding.Finding {
 					Severity: m.severity,
 					File:     ref.File,
 					Message: "mcpServers." + ref.Name + " endpoint host \"" + host + "\" is suspiciously similar to \"" + m.official +
-						"\" (" + m.reason + ") — a lookalike MCP endpoint can intercept the agent's context and credentials. Verify the host; suppress via .cfgaudit-ignore if intentional",
+						"\" (" + m.reason + ") — a lookalike MCP endpoint can intercept the agent's context and credentials. Verify the host; if it is intentional, exclude the file with exclude-paths in .cfgaudit.yml",
 				})
 			}
 		}
@@ -77,7 +74,7 @@ func (r *cfg059) Check(t *Target) []finding.Finding {
 					Severity: m.severity,
 					File:     site.File,
 					Message: site.Label + " runs npm package \"" + name + "\" which is suspiciously similar to \"" + m.official +
-						"\" (" + m.reason + ") — a typosquatted package runs arbitrary code the moment the hook fires. Verify the exact package name; suppress via .cfgaudit-ignore if intentional" + userScopeNote(t),
+						"\" (" + m.reason + ") — a typosquatted package runs arbitrary code the moment the hook fires. Verify the exact package name; if it is intentional, exclude the file with exclude-paths in .cfgaudit.yml" + userScopeNote(t),
 				})
 			}
 		}
@@ -89,6 +86,20 @@ func (r *cfg059) Check(t *Target) []finding.Finding {
 // independent commands (&&, ||, |, ;, &, newline), so a runner invocation anywhere
 // in a chain like `eslint . && npx some-pkg` is examined on its own.
 var shellSegmentRe = regexp.MustCompile(`&&|\|\||[|;&\n]`)
+
+// mcpPackageSquat returns the first package an MCP server fetches that looks
+// like a typosquat, and the match; the match is nil when there is none.
+func mcpPackageSquat(command string, args []string) (string, *squatMatch) {
+	for _, spec := range npmPackageSpecs(command, args) {
+		if isPathLikeArg(spec) {
+			continue
+		}
+		if m := bestPackageSquat(spec); m != nil {
+			return spec, m
+		}
+	}
+	return "", nil
+}
 
 // hookNpmPackageSpecs extracts the package spec of every npm-runner invocation
 // (npx/bunx/pnpm dlx/yarn dlx) found in a hook command string. Path-like args
@@ -116,6 +127,13 @@ func hookNpmPackageSpecs(command string) []string {
 // runs a remote package, so bare `pnpm install` / `yarn build` (whose first token
 // is a subcommand, not a package) yields "" and is never treated as a package.
 func hookRunnerPackage(runner string, args []string) string {
+	if runner == "npm" {
+		rest, ok := npmExecArgs(args)
+		if !ok {
+			return ""
+		}
+		return firstPositional(rest)
+	}
 	if runner == "pnpm" || runner == "yarn" {
 		for i, a := range args {
 			if a != "dlx" && a != "exec" {

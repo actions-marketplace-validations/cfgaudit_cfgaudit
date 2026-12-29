@@ -1,0 +1,9 @@
+exit 1
+CFG049 info .codex/config.toml:3
+CFG049 info .mcp.json:3
+CFG049 info .mcp.json:4
+CFG049 info opencode.json:3
+CFG126 error .codex/config.toml:1
+CFG126 error .cursor/mcp.json:3
+CFG126 error .mcp.json:3
+CFG126 error opencode.json:3

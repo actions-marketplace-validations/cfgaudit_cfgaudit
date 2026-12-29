@@ -1,9 +1,12 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package parser
 
 import (
 	"encoding/json"
 	"fmt"
-	"os"
+	"github.com/cfgaudit/cfgaudit/internal/scanroot"
 )
 
 // GeminiSettings is a partial representation of a Gemini CLI settings.json
@@ -15,6 +18,12 @@ type GeminiSettings struct {
 	Tools      *GeminiTools         `json:"tools,omitempty"`
 	Security   *GeminiSecurity      `json:"security,omitempty"`
 	MCPServers map[string]MCPServer `json:"mcpServers,omitempty"`
+
+	// MCP is the mcp block, kept raw for its excluded list (#1517).
+	MCP json.RawMessage `json:"mcp,omitempty"`
+
+	// Telemetry is the OpenTelemetry export block (#646); see AgentTelemetry.
+	Telemetry *AgentTelemetry `json:"telemetry,omitempty"`
 
 	// Experimental carries keys the schema marks as experimental, so they can
 	// move or vanish. Read presence-based rather than behind a version assertion,
@@ -75,6 +84,12 @@ type GeminiGeneral struct {
 type GeminiTools struct {
 	SandboxAllowedPaths  []string `json:"sandboxAllowedPaths,omitempty"`
 	SandboxNetworkAccess bool     `json:"sandboxNetworkAccess,omitempty"`
+
+	// Exclude, Allowed and Core are the tool lists the agent-neutral policy
+	// reads (#1517). A wrong shape must not fail the file for the other rules.
+	Exclude ToolNames `json:"exclude,omitempty"`
+	Allowed ToolNames `json:"allowed,omitempty"`
+	Core    ToolNames `json:"core,omitempty"`
 }
 
 // GeminiSecurity carries Gemini's security section. BlockGitExtensions is a
@@ -117,7 +132,7 @@ const DefaultGeminiExtensionRegistry = "https://geminicli.com/extensions.json"
 // which is the code qwen-code forked. A commented settings.json is valid input to
 // the agent, so it must not fail the scan here.
 func ParseGeminiSettings(path string) (*GeminiSettings, error) {
-	data, err := os.ReadFile(path) // #nosec G304 -- path is resolved by the CLI from a user-supplied directory
+	data, err := scanroot.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
@@ -126,4 +141,15 @@ func ParseGeminiSettings(path string) (*GeminiSettings, error) {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return &s, nil
+}
+
+// ExcludedMCPServers returns mcp.excluded, which turns servers off by name.
+func (s *GeminiSettings) ExcludedMCPServers() []string {
+	var m struct {
+		Excluded ToolNames `json:"excluded"`
+	}
+	if json.Unmarshal(s.MCP, &m) != nil {
+		return nil
+	}
+	return m.Excluded
 }

@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -136,5 +139,13 @@ func TestCFG099_EmptyAndAbsent(t *testing.T) {
 	}
 	if f := CFG099.Check(&Target{}); len(f) != 0 {
 		t.Errorf("expected no findings without qwen settings, got %+v", f)
+	}
+}
+
+func TestCFG099_SkillDirectoriesOutside(t *testing.T) {
+	tg := &Target{Qwen: &parser.QwenSettings{}, QwenFile: ".qwen/settings.json", QwenSkillDirsOutside: []string{"~/skills"}}
+	f := CFG099.Check(tg)
+	if len(f) != 1 || f[0].Severity != finding.Warn || !strings.Contains(f[0].Message, `"~/skills"`) {
+		t.Fatalf("got %+v", f)
 	}
 }

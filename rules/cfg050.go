@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -41,16 +44,30 @@ var authHeaderNames = map[string]bool{
 // value that is nothing but the scheme word leaves an empty credential and is
 // skipped. Real configs do carry that: four header values in a 108-file Continue
 // sample are a bare "Basic", which names an auth scheme and holds no secret.
-var authSchemeRe = regexp.MustCompile(`^(?i:bearer|basic|token)(?:\s+|$)`)
+var authSchemeRe = regexp.MustCompile(`^(?i:bearer|basic|token|apikey)(?:\s+|$)`)
 
 // literalQuotes are the characters a doubly-quoted YAML or JSON string leaves
 // around its own value. They are not part of the credential, and leaving them on
 // defeats both the scheme strip and the placeholder checks.
 const literalQuotes = "'\"`"
 
+// minCredentialLen is the length below which a literal auth-header credential
+// is a placeholder ("Bearer X", "Token abc") rather than a real token: API
+// keys, bearer tokens and Basic credentials are all longer.
+const minCredentialLen = 8
+
 // placeholderRe matches obvious non-secret placeholder values that should not be
 // flagged (e.g. "<your-token>", "changeme", "xxxxx", "TODO").
 var placeholderRe = regexp.MustCompile(`(?i)^(<.*>|x{3,}|changeme|your[-_ ].*|todo|placeholder|example|\.\.\.)$`)
+
+// AZURE_TOKEN_CREDENTIALS names an Azure SDK credential chain, not a secret.
+// Exempt only documented selector strings, not arbitrary values (#1191).
+var azureCredentialClass = regexp.MustCompile(`^[A-Za-z]+Credential$`)
+
+func azureCredentialSelector(key, value string) bool {
+	return strings.EqualFold(key, "AZURE_TOKEN_CREDENTIALS") &&
+		(value == "dev" || value == "prod" || azureCredentialClass.MatchString(value))
+}
 
 // Check flags hardcoded secrets in an MCP server's env or headers block — the
 // MCP analogue of CFG007 (which only covers settings.json env). Covers every MCP
@@ -58,26 +75,84 @@ var placeholderRe = regexp.MustCompile(`(?i)^(<.*>|x{3,}|changeme|your[-_ ].*|to
 // the same shape of committed request credential. Shares CFG007's secret detector
 // for values and key names.
 func (r *cfg050) Check(t *Target) []finding.Finding {
-	findings := r.checkAgentHookHeaders(t)
+	findings := r.checkClaudeHookHeaders(t)
+	findings = append(findings, r.checkAgentHookHeaders(t)...)
+	// Gemini telemetry.otlpHeaders (#646) go on every export request; the 0.65
+	// nightly sent a project's literal Authorization header with them.
+	if t != nil && t.Gemini != nil && t.Gemini.Telemetry != nil {
+		findings = append(findings, headerSecretsAt("telemetry.otlpHeaders", t.Gemini.Telemetry.OtlpHeaders, t.GeminiFile, t)...)
+	}
 	findings = append(findings, r.checkMarketplaceHeaders(t)...)
 	findings = append(findings, r.checkContinueRequestOptions(t)...)
 	findings = append(findings, r.checkZedEnv(t)...)
+	findings = append(findings, r.checkAgentHostTokens(t)...)
+	findings = append(findings, r.checkJunie(t)...)
+	for _, site := range commandSitesWithScripts(t) {
+		for _, what := range commandSecrets(site.raw()) {
+			f := secretFinding(site.Label, what, site.File, t)
+			f.Line = site.Line
+			findings = append(findings, f)
+		}
+	}
 	for _, ref := range t.mcpServerRefs() {
 		base := "mcpServers." + ref.Name
 
 		for _, k := range sortedKeys(ref.Server.Env) {
 			v := strings.TrimSpace(ref.Server.Env[k])
-			if v == "" || isSecretReference(v) {
+			if v == "" || isSecretReference(v) || azureCredentialSelector(k, v) {
 				continue
 			}
 			if label, ok := matchSecretPattern(v); ok {
 				findings = append(findings, secretFinding(base+".env."+k, "a hardcoded "+label, ref.File, t))
-			} else if hasSecretSuffix(k) {
+			} else if literalUnderSecretName(k, v) {
 				findings = append(findings, secretFinding(base+".env."+k, "a secret-like name with a literal value", ref.File, t))
 			}
 		}
 
 		findings = append(findings, headerSecrets(base, ref.Server.Headers, ref.File, t)...)
+
+		// The URL and the arguments carry credentials too (#1046).
+		for _, what := range urlSecrets(ref.Server.URL) {
+			findings = append(findings, secretFinding(base+".url", what, ref.File, t))
+		}
+		for _, s := range argSecrets(ref.Server.Args) {
+			findings = append(findings, secretFinding(argLabel(base, s.index), s.what, ref.File, t))
+		}
+
+		// Cursor's static OAuth auth.CLIENT_SECRET on a remote server (#649).
+		// Cursor documents the ${env:...} form as the alternative.
+		if a := ref.Server.Auth; a != nil {
+			if v := unquoteValue(strings.TrimSpace(a.ClientSecret)); v != "" && !isSecretReference(v) && !strings.HasPrefix(v, "${env:") && !placeholderRe.MatchString(v) && !screamingPlaceholderRe.MatchString(v) {
+				findings = append(findings, secretFinding(base+".auth.CLIENT_SECRET", "a hardcoded OAuth client secret", ref.File, t))
+			}
+		}
+
+		// A literal OAuth client secret (#615). Codex has no environment-variable
+		// form for it, so the fix is the user-level config, not a reference.
+		if v := strings.TrimSpace(ref.Server.OAuthClientSecret); v != "" && !isSecretReference(v) && !placeholderRe.MatchString(v) && !screamingPlaceholderRe.MatchString(v) {
+			findings = append(findings, finding.Finding{
+				RuleID:   "CFG050",
+				Severity: finding.Error,
+				File:     ref.File,
+				Message:  base + ".oauth.client_secret contains a hardcoded OAuth client secret: Codex sends it in the token exchange for this server, and it has no environment-variable form, so move the oauth table to your user-level ~/.codex/config.toml rather than committing it" + userScopeNote(t),
+			})
+		}
+	}
+	return findings
+}
+
+// checkClaudeHookHeaders reports hardcoded credentials in the headers of a
+// Claude Code http hook, in a settings file, a plugin hooks.json or a subagent's
+// frontmatter (#745). Like the Copilot check below, disableAllHooks does not
+// suppress it: the secret is committed whether or not the hook runs.
+func (r *cfg050) checkClaudeHookHeaders(t *Target) []finding.Finding {
+	var findings []finding.Finding
+	for _, set := range claudeHookSets(t) {
+		set.each(func(loc string, h parser.HookCommand) {
+			if len(h.Headers) > 0 {
+				findings = append(findings, headerSecrets(loc, h.Headers, set.file, t)...)
+			}
+		})
 	}
 	return findings
 }
@@ -240,7 +315,7 @@ func (r *cfg050) checkZedEnv(t *Target) []finding.Finding {
 			loc := "Zed " + site.Label + ".env." + k
 			if label, ok := matchSecretPattern(v); ok {
 				findings = append(findings, secretFinding(loc, "a hardcoded "+label, t.ZedSettingsFile, t))
-			} else if hasSecretSuffix(k) && !screamingPlaceholderRe.MatchString(v) {
+			} else if literalUnderSecretName(k, v) && !screamingPlaceholderRe.MatchString(v) {
 				findings = append(findings, secretFinding(loc, "a secret-like name with a literal value", t.ZedSettingsFile, t))
 			}
 		}
@@ -252,33 +327,61 @@ func (r *cfg050) checkZedEnv(t *Target) []finding.Finding {
 // value pattern (a recognised token shape) or by header name (an auth header
 // carrying a literal, non-placeholder credential).
 func headerSecrets(base string, headers map[string]string, file string, t *Target) []finding.Finding {
+	return headerSecretsAt(base+".headers", headers, file, t)
+}
+
+// headerSecretsAt is headerSecrets for a header block whose key path is not
+// <base>.headers, such as Gemini's telemetry.otlpHeaders.
+// checkJunie reports the literal API keys and proxy headers of a Junie project
+// config (#1413). A byok value is an API key by definition, so any literal one
+// counts.
+func (r *cfg050) checkJunie(t *Target) []finding.Finding {
+	if t == nil || t.Junie == nil {
+		return nil
+	}
+	var findings []finding.Finding
+	for _, k := range sortedKeys(t.Junie.BYOK) {
+		if v := strings.TrimSpace(t.Junie.BYOK[k]); v != "" && !isSecretReference(v) && !literalPlaceholder(v) {
+			findings = append(findings, secretFinding("Junie byok."+k, "a literal API key", t.JunieFile, t))
+		}
+	}
+	for i, p := range t.Junie.Proxies {
+		headers := map[string]string{}
+		for _, h := range p.Headers {
+			if k, v, ok := strings.Cut(h, ":"); ok {
+				headers[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+		findings = append(findings, headerSecretsAt("Junie proxies["+strconv.Itoa(i)+"].headers", headers, t.JunieFile, t)...)
+	}
+	return findings
+}
+
+func headerSecretsAt(prefix string, headers map[string]string, file string, t *Target) []finding.Finding {
 	var findings []finding.Finding
 	for _, k := range sortedKeys(headers) {
-		v := unquoteValue(strings.TrimSpace(headers[k]))
-		if v == "" || isSecretReference(v) {
-			continue
-		}
-		if label, ok := matchSecretPattern(v); ok {
-			findings = append(findings, secretFinding(base+".headers."+k, "a hardcoded "+label, file, t))
-			continue
-		}
-		// An auth header carrying a literal (non-placeholder) credential.
-		if authHeaderNames[strings.ToLower(k)] {
-			cred := strings.TrimSpace(authSchemeRe.ReplaceAllString(v, ""))
-			if cred == "" || isSecretReference(cred) || placeholderRe.MatchString(cred) {
-				continue
-			}
-			if screamingPlaceholderRe.MatchString(cred) {
-				continue // an unfilled template such as "TU_API_KEY_AQUI"
-			}
-			what := "a hardcoded credential"
-			if label, ok := matchSecretPattern(cred); ok {
-				what = "a hardcoded " + label
-			}
-			findings = append(findings, secretFinding(base+".headers."+k, what, file, t))
+		if what, ok := headerCredential(k, headers[k]); ok {
+			findings = append(findings, secretFinding(prefix+"."+k, what, file, t))
 		}
 	}
 	return findings
+}
+
+// publishableKeyPrefixes are keys their vendors issue to be shipped in public
+// clients: Supabase's publishable key ("safe to expose") and Stripe's
+// publishable keys. A Claude Code http hook posting to a Supabase REST endpoint
+// sends one as apikey and Authorization, which is how the 101-file sample for
+// #745 had it. PostHog's project token (phc_) is the same kind of key, sent
+// from every browser that loads the site (#1668).
+var publishableKeyPrefixes = []string{"sb_publishable_", "pk_live_", "pk_test_", "phc_"}
+
+func publishableKey(cred string) bool {
+	for _, p := range publishableKeyPrefixes {
+		if strings.HasPrefix(cred, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // unquoteValue removes one layer of literal surrounding quotes. A value that is
@@ -307,4 +410,22 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// checkAgentHostTokens reports a literal connectionToken in
+// chat.workspaceRemoteAgentHosts (#1394): a committed token is a committed
+// secret, whichever host it is for.
+func (r *cfg050) checkAgentHostTokens(t *Target) []finding.Finding {
+	if t == nil || t.VSCodeSettings == nil {
+		return nil
+	}
+	var findings []finding.Finding
+	for _, h := range workspaceAgentHosts(t.VSCodeSettings) {
+		token := strings.TrimSpace(h.ConnectionToken)
+		if token == "" || isSecretReference(token) {
+			continue
+		}
+		findings = append(findings, secretFinding(workspaceAgentHostsKey+" connectionToken of "+h.Address, "a literal connection token", t.VSCodeSettingsFile, t))
+	}
+	return findings
 }

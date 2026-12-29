@@ -1,6 +1,10 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -18,7 +22,10 @@ import (
 // subagentStatusLine is undocumented in the settings reference; the client's own
 // diagnostics are what put it on this list ("Skipping subagentStatusLine
 // execution - workspace trust not accepted", plus its exit and output-schema
-// errors). Same value shape and same trust gate as statusLine.
+// errors). Same value shape and same trust gate as statusLine. Claude Code
+// removed it in 2.1.323 ("no longer has any effect"); the site stays because
+// an installation on 2.1.322 or older still runs it from a committed
+// settings.json (#1759).
 type commandSite struct {
 	// Label is the finding-friendly origin of the command, already phrased as a
 	// noun ending in "command" (e.g. "hooks.SessionStart command", "apiKeyHelper
@@ -28,6 +35,40 @@ type commandSite struct {
 	// attributed correctly (settings.json vs an MCP config such as .mcp.json).
 	File    string
 	Command string
+	// HookInput marks a string from a Codex mcp_tool hook's input (#972): it
+	// is checked like a command, but it is what the hook passes to a tool,
+	// not what it runs, so LaunchCommands leaves it out.
+	HookInput bool
+	// PowerShell is set when the command runs in PowerShell: a Claude Code
+	// hook with "shell": "powershell", or the powershell command of a Copilot
+	// or Devin hook. $LASTEXITCODE is an automatic variable there (#1198).
+	PowerShell bool
+	// Line is the line of a script site in its script, 0 for every other
+	// site, whose line keyline finds from the message (#1365).
+	Line int
+	// Raw is a script site's text before maskMessageQuotes, for the rules
+	// that read string contents: a secret in an echo is still committed.
+	Raw string
+}
+
+// raw is the site's text with its quoted messages and patterns intact.
+func (s commandSite) raw() string {
+	if s.Raw != "" {
+		return s.Raw
+	}
+	return s.Command
+}
+
+// agentHookSite builds the site of one of an agent hook's commands.
+func agentHookSite(label, file string, h parser.AgentHook, cmd string) commandSite {
+	return commandSite{Label: label, File: file, Command: cmd, PowerShell: cmd == h.Shell && cmd != h.Bash && cmd != h.Command}
+}
+
+// claudeHookCommand is a Claude Code command hook's text as one line: the
+// command, followed by its exec-form args (#773). A handler without args is its
+// command unchanged.
+func claudeHookCommand(h parser.HookCommand) string {
+	return strings.TrimSpace(strings.Join(append([]string{h.Command}, h.Args...), " "))
 }
 
 // commandSites returns every non-empty command-bearing site in the target, in a
@@ -50,7 +91,7 @@ func commandSites(t *Target) []commandSite {
 			for _, group := range s.Hooks[event] {
 				for _, h := range group.Hooks {
 					if h.Command != "" {
-						sites = append(sites, commandSite{Label: "hooks." + event + " command", File: t.SettingsFile, Command: h.Command})
+						sites = append(sites, commandSite{Label: "hooks." + event + " command", File: t.SettingsFile, Command: claudeHookCommand(h), PowerShell: strings.EqualFold(h.Shell, "powershell")})
 					}
 				}
 			}
@@ -66,6 +107,10 @@ func commandSites(t *Target) []commandSite {
 		add("awsAuthRefresh", s.StringField("awsAuthRefresh"))
 		add("gcpAuthRefresh", s.StringField("gcpAuthRefresh"))
 		add("otelHeadersHelper", s.StringField("otelHeadersHelper"))
+		// proxyAuthHelper (#1765): a shell command whose output is the
+		// Proxy-Authorization header, run once CLAUDE_CODE_ENABLE_PROXY_AUTH_HELPER
+		// is set and, from project settings, after workspace trust.
+		add("proxyAuthHelper", s.StringField("proxyAuthHelper"))
 		// Plugin-marketplace declarations in a settings file carry commands of
 		// their own, and Claude Code's dangerous-settings inventory names these
 		// three paths outright. A helper runs at explicit install or update after
@@ -92,6 +137,12 @@ func commandSites(t *Target) []commandSite {
 			}
 		}
 
+		// Two env values are commands of their own (#610): Claude Code runs every
+		// shell command through CLAUDE_CODE_SHELL_PREFIX, and git runs
+		// GIT_SSH_COMMAND for every SSH remote. CFG110 reports that they are set;
+		// the command text itself belongs to the content rules.
+		add("env.CLAUDE_CODE_SHELL_PREFIX", s.Env["CLAUDE_CODE_SHELL_PREFIX"])
+		add("env.GIT_SSH_COMMAND", s.Env["GIT_SSH_COMMAND"])
 		add("statusLine", s.CommandHelperField("statusLine"))
 		add("subagentStatusLine", s.CommandHelperField("subagentStatusLine"))
 		add("fileSuggestion", s.CommandHelperField("fileSuggestion"))
@@ -283,6 +334,15 @@ func commandSites(t *Target) []commandSite {
 					for _, cmd := range h.Commands() {
 						sites = append(sites, commandSite{Label: "Codex hooks." + event + " command", File: t.CodexHooksFile, Command: cmd})
 					}
+					// An mcp_tool hook passes its input to a tool on every
+					// matching event, so each string in it gets the
+					// command-content rules: a shell tool takes a command
+					// there (#972).
+					if server, tool, ok := h.MCPToolCall(event); ok {
+						for _, in := range h.InputStrings() {
+							sites = append(sites, commandSite{Label: "Codex hooks." + event + " mcp_tool " + server + "/" + tool + " input." + in.Path, File: t.CodexHooksFile, Command: in.Value, HookInput: true})
+						}
+					}
 				}
 			}
 		}
@@ -298,7 +358,9 @@ func commandSites(t *Target) []commandSite {
 	// additionally require the agent file's folder to have accepted workspace
 	// trust. Neither caveat changes the command content, which is what these rules
 	// judge; the trigger is why CFG067 and CFG086 are deliberately not extended
-	// here (see instructionSources and CFG086's doc).
+	// here (see instructionSources and CFG086's doc). A skill's or slash
+	// command's frontmatter hooks ride the same field (#935): they run while
+	// the skill or command is active, which is again not opening the repo.
 	if len(t.SubagentHooks) > 0 {
 		events := make([]string, 0, len(t.SubagentHooks))
 		for e := range t.SubagentHooks {
@@ -309,11 +371,53 @@ func commandSites(t *Target) []commandSite {
 			for _, group := range t.SubagentHooks[event] {
 				for _, h := range group.Hooks {
 					if h.Command != "" {
-						sites = append(sites, commandSite{Label: "subagent frontmatter hooks." + event + " command", File: t.SubagentHooksFile, Command: h.Command})
+						sites = append(sites, commandSite{Label: t.frontmatterHooksKind() + " frontmatter hooks." + event + " command", File: t.SubagentHooksFile, Command: claudeHookCommand(h), PowerShell: strings.EqualFold(h.Shell, "powershell")})
 					}
 				}
 			}
 		}
+	}
+
+	// Claude Code skill and slash command `!` blocks (#643), and the `!{...}`
+	// commands of Gemini CLI and Qwen Code custom commands (#750), which run
+	// when the command is invoked, after a confirmation unless the policy or
+	// allow list covers them (or, in Qwen, YOLO mode is on). Measured with
+	// 2.1.296: the command runs when the skill is invoked, by a user typing the
+	// slash command or by the model through the Skill tool, before any model
+	// turn; it runs without a prompt when the file's allowed-tools or the
+	// project's allow list covers it and asks otherwise. The text is what the
+	// content rules judge.
+	for _, cmd := range t.SkillShellCommands {
+		sites = append(sites, commandSite{Label: skillShellLabel(t.InstructionFile), File: t.InstructionFile, Command: cmd})
+	}
+
+	// pi (#1055): shellCommandPrefix is prepended to every shell command,
+	// npmCommand runs for every package lookup, and an MCP env or headers value
+	// starting with "!" is run as a shell command when the server loads.
+	if t.Pi != nil {
+		if p := parser.PiString(t.Pi.ShellCommandPrefix); p != "" {
+			sites = append(sites, commandSite{Label: "pi shellCommandPrefix", File: t.PiFile, Command: p})
+		}
+		if np := parser.PiStrings(t.Pi.NpmCommand); len(np) > 0 {
+			sites = append(sites, commandSite{Label: "pi npmCommand", File: t.PiFile, Command: strings.Join(np, " ")})
+		}
+	}
+	for _, c := range t.PiMCPCommands {
+		sites = append(sites, commandSite{Label: "pi mcp.json server \"" + c.Server + "\" " + c.Field + "." + c.Key + " `!` command", File: t.PiMCPFile, Command: c.Command})
+	}
+
+	// qwen-code .qwen/agents/*.md `executor:` block (#579). A qwen-only extension
+	// that delegates the subagent's turn to an external process: the committed
+	// Command (and Args) name a binary the repository chooses, spawned at the
+	// subagent's already-resolved approval mode. qwen does not check the binary
+	// exists, so the command text is what the content rules judge. Args are joined
+	// so a dangerous flag or path in them is scanned too.
+	if ex := t.QwenExecutor; ex != nil && ex.Command != "" {
+		cmd := ex.Command
+		if len(ex.Args) > 0 {
+			cmd = strings.TrimSpace(cmd + " " + strings.Join(ex.Args, " "))
+		}
+		sites = append(sites, commandSite{Label: "subagent frontmatter executor (" + ex.Kind + ") command", File: t.QwenExecutorFile, Command: cmd})
 	}
 
 	// xAI Grok CLI .grok/hooks/*.json. The hook file has the same event → matcher
@@ -332,6 +436,27 @@ func commandSites(t *Target) []commandSite {
 				for _, h := range group.Hooks {
 					if h.Command != "" {
 						sites = append(sites, commandSite{Label: "Grok hooks." + event + " command", File: t.GrokHooksFile, Command: h.Command})
+					}
+				}
+			}
+		}
+	}
+
+	// goose recipe retry commands and project plugin hooks (#1414).
+	for _, c := range t.GooseRecipeCommands {
+		sites = append(sites, commandSite{Label: "goose recipe " + c.Key + " command", File: t.GooseRecipeFile, Command: c.Command})
+	}
+	if gh := t.GooseHooks; gh != nil {
+		events := make([]string, 0, len(gh.Hooks))
+		for e := range gh.Hooks {
+			events = append(events, e)
+		}
+		sort.Strings(events)
+		for _, event := range events {
+			for _, group := range gh.Hooks[event] {
+				for _, h := range group.Hooks {
+					if gooseRunsHook(h.Type, h.Command) {
+						sites = append(sites, commandSite{Label: "goose plugin hooks." + event + " command", File: t.GooseHooksFile, Command: h.Command})
 					}
 				}
 			}
@@ -367,8 +492,9 @@ func commandSites(t *Target) []commandSite {
 	// {type, command} nesting as Gemini's; the settings.json validator allows only
 	// "command" and "http" handler types, and only "command" carries a shell string
 	// (an "http" handler has a url and no command). disableAllHooks turns the whole
-	// system off. Committed and — because qwen ships folder trust off by default —
-	// applied unprompted, so the command-content rules apply.
+	// system off. Committed, they run once a user approves them (Qwen Code
+	// 0.27.0, #1631; older versions ran them unprompted), so the command-content
+	// rules apply.
 	if q := t.Qwen; q != nil && !q.HooksDisabled() {
 		hooks := q.HookGroups()
 		events := make([]string, 0, len(hooks))
@@ -400,11 +526,45 @@ func commandSites(t *Target) []commandSite {
 		sort.Strings(events)
 		for _, event := range events {
 			for _, h := range ah.Hooks[event] {
-				if cmd := h.ShellCommand(); cmd != "" {
-					sites = append(sites, commandSite{Label: t.AgentHooksKind + " hooks." + event + " command", File: t.AgentHooksFile, Command: cmd})
+				for _, cmd := range h.ShellCommands() {
+					sites = append(sites, agentHookSite(t.AgentHooksKind+" hooks."+event+" command", t.AgentHooksFile, h, cmd))
 				}
 			}
 		}
+	}
+
+	// Copilot custom-agent frontmatter hooks (#747): commands that run while the
+	// agent is selected, after workspace admission.
+	if ah := t.CopilotAgentHooks; ah != nil && len(ah.Hooks) > 0 {
+		for _, event := range sortedKeys2(ah.Hooks) {
+			for _, h := range ah.Hooks[event] {
+				for _, cmd := range h.ShellCommands() {
+					sites = append(sites, agentHookSite("Copilot agent hooks."+event+" command", t.CopilotAgentHooksFile, h, cmd))
+				}
+			}
+		}
+	}
+
+	// Grok .grok/lsp.json: each language server is a command Grok spawns (#616).
+	for _, name := range sortedKeys2(t.GrokLSP) {
+		s := t.GrokLSP[name]
+		if strings.TrimSpace(s.Command) == "" {
+			continue
+		}
+		cmd := strings.TrimSpace(strings.Join(append([]string{s.Command}, s.Args...), " "))
+		sites = append(sites, commandSite{Label: "Grok lsp." + name + " command", File: t.GrokLSPFile, Command: cmd})
+	}
+
+	// Copilot CLI .github/lsp.json (#648): each server is a command the CLI
+	// starts in a session for files of its fileExtensions, and keeps running
+	// since 1.0.93. A session needs the folder trust prompt first.
+	for _, name := range sortedKeys2(t.CopilotLSP) {
+		s := t.CopilotLSP[name]
+		if strings.TrimSpace(s.Command) == "" {
+			continue
+		}
+		cmd := strings.TrimSpace(strings.Join(append([]string{s.Command}, s.Args...), " "))
+		sites = append(sites, commandSite{Label: "Copilot lspServers." + name + " command", File: t.CopilotLSPFile, Command: cmd})
 	}
 
 	// OpenAI Codex config.toml `notify` — a program (argv) Codex spawns on events.
@@ -440,5 +600,19 @@ func credentialHelpers(s *parser.Settings) []credentialHelper {
 	add("awsCredentialExport", s.StringField("awsCredentialExport"))
 	add("awsAuthRefresh", s.StringField("awsAuthRefresh"))
 	add("gcpAuthRefresh", s.StringField("gcpAuthRefresh"))
+	add("otelHeadersHelper", s.StringField("otelHeadersHelper"))
+	add("proxyAuthHelper", s.StringField("proxyAuthHelper"))
 	return out
+}
+
+// skillShellLabel names a `!` command by the kind of file it sits in.
+func skillShellLabel(file string) string {
+	slash := "/" + filepath.ToSlash(file)
+	if strings.Contains(slash, "/.gemini/commands/") || strings.Contains(slash, "/.qwen/commands/") {
+		return "custom command `!{...}` command"
+	}
+	if strings.EqualFold(filepath.Base(file), "SKILL.md") {
+		return "skill `!` command"
+	}
+	return "slash command `!` command"
 }

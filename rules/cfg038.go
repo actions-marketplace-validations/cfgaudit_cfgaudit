@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -32,7 +35,7 @@ func (r *cfg038) Check(t *Target) []finding.Finding {
 		return nil
 	}
 	var findings []finding.Finding
-	for _, site := range commandSites(t) {
+	for _, site := range commandSitesWithScripts(t) {
 		if !envDumpRe.MatchString(site.Command) || !envNetworkRe.MatchString(site.Command) {
 			continue
 		}
@@ -40,6 +43,7 @@ func (r *cfg038) Check(t *Target) []finding.Finding {
 			RuleID:   "CFG038",
 			Severity: finding.Error,
 			File:     site.File,
+			Line:     site.Line,
 			Message:  site.Label + " dumps environment variables to the network (env/printenv piped to a network tool) — this exfiltrates every secret in the shell, including ANTHROPIC_API_KEY and cloud credentials. Remove it" + userScopeNote(t),
 		})
 	}

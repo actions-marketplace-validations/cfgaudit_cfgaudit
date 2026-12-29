@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -20,13 +23,17 @@ func (r *cfg043) ID() string { return "CFG043" }
 var cloudProviders = []struct {
 	name    string
 	re      *regexp.Regexp
+	samples []string
 	suggest []string
 }{
 	{"AWS", regexp.MustCompile(`(?i)\.aws(/|\*|$)`),
+		[]string{".aws/credentials", ".aws/config"},
 		[]string{"Read(//**/.aws/credentials)", "Read(//**/.aws/config)"}},
 	{"GCP", regexp.MustCompile(`(?i)gcloud|application_default_credentials`),
+		[]string{".config/gcloud/credentials.db", "application_default_credentials.json"},
 		[]string{"Read(//**/.config/gcloud/**)", "Read(//**/application_default_credentials.json)"}},
 	{"Azure", regexp.MustCompile(`(?i)\.azure(/|\*|$)`),
+		[]string{".azure/accessTokens.json"},
 		[]string{"Read(//**/.azure/**)"}},
 }
 
@@ -37,16 +44,13 @@ func (r *cfg043) Check(t *Target) []finding.Finding {
 	if t == nil || t.Settings == nil || t.Settings.Permissions == nil {
 		return nil
 	}
-	deny := t.Settings.Permissions.Deny
+	deny := t.effectiveDeny()
 	if len(deny) == 0 {
 		return nil
 	}
-	if denyCoversEverything(deny, t.ClaudeVersion) {
-		return nil // a deny-all "*"/Read(**) entry already blocks every read
-	}
 	var missing, suggest []string
 	for _, p := range cloudProviders {
-		if !denyCoversAny(deny, p.re) {
+		if !denyReadsCovered(deny, p.re, p.samples, t.ClaudeVersion) {
 			missing = append(missing, p.name)
 			suggest = append(suggest, p.suggest...)
 		}
@@ -54,11 +58,12 @@ func (r *cfg043) Check(t *Target) []finding.Finding {
 	if len(missing) == 0 {
 		return nil
 	}
+	sev, note := credentialCoverageAt(t, deny, len(missing) < len(cloudProviders), true)
 	return []finding.Finding{{
 		RuleID:   "CFG043",
-		Severity: finding.Error,
+		Severity: sev,
 		File:     t.SettingsFile,
 		Message: "permissions.deny does not restrict cloud credential files for " + strings.Join(missing, ", ") +
-			" — Claude can read and exfiltrate infrastructure access keys; add " + strings.Join(suggest, ", ") + " to permissions.deny" + userScopeNote(t),
+			" — Claude can read and exfiltrate infrastructure access keys; add " + strings.Join(suggest, ", ") + " to permissions.deny" + note + userScopeNote(t),
 	}}
 }

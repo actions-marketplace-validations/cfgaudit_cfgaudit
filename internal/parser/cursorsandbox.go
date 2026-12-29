@@ -1,9 +1,12 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package parser
 
 import (
 	"encoding/json"
 	"fmt"
-	"os"
+	"github.com/cfgaudit/cfgaudit/internal/scanroot"
 )
 
 // CursorSandbox is a partial representation of a Cursor `.cursor/sandbox.json`
@@ -29,6 +32,13 @@ type CursorSandbox struct {
 	// is not an escape route for writes but can still expose secrets to the agent.
 	AdditionalReadwritePaths []string `json:"additionalReadwritePaths,omitempty"`
 	AdditionalReadonlyPaths  []string `json:"additionalReadonlyPaths,omitempty"`
+
+	// ReadBoundary ("system" | "workspace", default "system", Cursor 3.23+) and
+	// AdditionalReadPaths (the Read Allowlist, used only with "workspace") are the
+	// two fields Cursor merges as "per-repo replaces per-user" (#649), so a
+	// committed value decides them for a teammate who chose otherwise.
+	ReadBoundary        string   `json:"readBoundary,omitempty"`
+	AdditionalReadPaths []string `json:"additionalReadPaths,omitempty"`
 
 	// DisableTmpWrite removes default write access to /tmp and the system temp
 	// directories. Setting it true makes the sandbox MORE restrictive, so it is
@@ -59,7 +69,7 @@ func (s *CursorSandbox) Empty() bool {
 	if s.Type != "" || s.EnableSharedBuildCache || s.DisableTmpWrite {
 		return false
 	}
-	if len(s.AdditionalReadwritePaths) > 0 || len(s.AdditionalReadonlyPaths) > 0 {
+	if len(s.AdditionalReadwritePaths) > 0 || len(s.AdditionalReadonlyPaths) > 0 || s.ReadBoundary != "" || len(s.AdditionalReadPaths) > 0 {
 		return false
 	}
 	np := s.NetworkPolicy
@@ -70,7 +80,7 @@ func (s *CursorSandbox) Empty() bool {
 // its config files with JSONC examples, so comments and trailing commas are
 // stripped before decoding, as for .cursor/permissions.json.
 func ParseCursorSandbox(path string) (*CursorSandbox, error) {
-	data, err := os.ReadFile(path) // #nosec G304 -- path is resolved by the CLI from a user-supplied directory
+	data, err := scanroot.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}

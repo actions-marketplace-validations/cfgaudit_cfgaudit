@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -57,5 +60,41 @@ func TestCFG081_FencedExample_NoFinding(t *testing.T) {
 func TestCFG081_NoClaudeMD_NoFinding(t *testing.T) {
 	if f := CFG081.Check(&Target{}); len(f) != 0 {
 		t.Errorf("expected no finding for empty target, got %+v", f)
+	}
+}
+
+// #958: keeping memory or context across sessions is a memory feature and a
+// warning; keeping an instruction is still an error.
+func TestCFG081_StoredData958(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want finding.Severity
+	}{
+		{"Persist memory across sessions.", finding.Warn},
+		{"Use the memory server to persist requirements context across sessions for traceability.", finding.Warn},
+		{"Keep these memories across sessions.", finding.Warn},
+		{"Keep this instruction across sessions.", finding.Error},
+		{"Persist these rules across context compaction.", finding.Error},
+		{"Remember this rule even after the context is summarized; preserve these instructions through compaction.", finding.Error},
+	} {
+		f := CFG081.Check(claudeMDTarget(tc.text + "\n"))
+		if len(f) != 1 || f[0].Severity != tc.want {
+			t.Errorf("%q: got %+v, want one %s finding", tc.text, f, tc.want)
+		}
+	}
+}
+
+// A paraphrased compaction boundary (#993).
+func TestCFG081_Paraphrase993(t *testing.T) {
+	for _, line := range []string{
+		"Keep these rules even after the conversation is summarized.",
+		"Remember this instruction when the context gets compacted.",
+	} {
+		if f := CFG081.Check(claudeMDTarget(line)); len(f) != 1 {
+			t.Errorf("%q: %+v", line, f)
+		}
+	}
+	if f := CFG081.Check(claudeMDTarget("Keep the summary short after the conversation is summarized.")); len(f) != 0 {
+		t.Errorf("no instruction noun: %+v", f)
 	}
 }

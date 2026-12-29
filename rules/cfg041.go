@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -18,6 +21,12 @@ func (r *cfg041) ID() string { return "CFG041" }
 // *.env, **/.env, **/.env.*, .env.local, etc.
 var envCoverRe = regexp.MustCompile(`(?i)\.env($|[./*])`)
 
+// envSecretPaths are representative .env secret paths an exception rule must
+// re-expose to count as carving this class. .env.example / .env.sample are
+// deliberately absent: a Read(!**/.env.example) carve is a safe template, not the
+// secret file, so it must not read as exposing .env.
+var envSecretPaths = []string{".env", ".env.local", "config/.env"}
+
 // Check flags a permissions.deny block that exists but does not restrict access
 // to .env files — Claude could then read database passwords, API keys, and other
 // credentials they contain. A missing deny block entirely is CFG006's job.
@@ -25,20 +34,18 @@ func (r *cfg041) Check(t *Target) []finding.Finding {
 	if t == nil || t.Settings == nil || t.Settings.Permissions == nil {
 		return nil
 	}
-	deny := t.Settings.Permissions.Deny
+	deny := t.effectiveDeny()
 	if len(deny) == 0 {
 		return nil // absent/empty deny is covered by CFG006
 	}
-	if denyCoversEverything(deny, t.ClaudeVersion) {
-		return nil // a deny-all "*"/Read(**) entry already blocks every read
-	}
-	if denyCoversAny(deny, envCoverRe) {
+	if denyReadsCovered(deny, envCoverRe, envSecretPaths, t.ClaudeVersion) {
 		return nil
 	}
+	sev, note := credentialCoverage(t, deny, false)
 	return []finding.Finding{{
 		RuleID:   "CFG041",
-		Severity: finding.Error,
+		Severity: sev,
 		File:     t.SettingsFile,
-		Message:  "permissions.deny does not restrict access to .env files — Claude can read credentials they contain; add \"Read(**/.env)\" and \"Read(**/.env.*)\" to permissions.deny" + userScopeNote(t),
+		Message:  "permissions.deny does not restrict access to .env files — Claude can read credentials they contain; add \"Read(**/.env)\" and \"Read(**/.env.*)\" to permissions.deny" + note + userScopeNote(t),
 	}}
 }

@@ -1,7 +1,10 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package parser
 
 import (
-	"os"
+	"github.com/cfgaudit/cfgaudit/internal/scanroot"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -37,9 +40,9 @@ var skillNameRe = regexp.MustCompile(`(?m)^name:\s*["']?([^"'\n]+?)["']?\s*$`)
 // Only entries with a frontmatter name are indexed. A file without one falls
 // back to its directory name, which cannot collide with another directory.
 func SkillNameCollisions(root string) (map[string][]SkillFileEntry, error) {
-	entries, err := os.ReadDir(root)
+	entries, err := scanroot.ReadDir(root)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if scanroot.IsAbsent(err) {
 			return nil, nil
 		}
 		return nil, err
@@ -50,7 +53,7 @@ func SkillNameCollisions(root string) (map[string][]SkillFileEntry, error) {
 			continue
 		}
 		path := filepath.Join(root, e.Name(), "SKILL.md")
-		data, err := os.ReadFile(path) // #nosec G304 -- path is derived from a user-supplied scan directory
+		data, err := scanroot.ReadFile(path)
 		if err != nil {
 			continue
 		}

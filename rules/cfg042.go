@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -32,16 +35,14 @@ func (r *cfg042) Check(t *Target) []finding.Finding {
 	if t == nil || t.Settings == nil || t.Settings.Permissions == nil {
 		return nil
 	}
-	deny := t.Settings.Permissions.Deny
+	deny := t.effectiveDeny()
 	if len(deny) == 0 {
 		return nil
 	}
-	if denyCoversEverything(deny, t.ClaudeVersion) {
-		return nil // a deny-all "*"/Read(**) entry already blocks every read
-	}
 	var missing, suggest []string
 	for _, kc := range keyCertExtensions {
-		if !denyCoversAny(deny, regexp.MustCompile(`(?i)\.`+kc.ext+`$`)) {
+		re := regexp.MustCompile(`(?i)\.` + kc.ext + `$`)
+		if !denyReadsCovered(deny, re, []string{"secret." + kc.ext}, t.ClaudeVersion) {
 			missing = append(missing, "*."+kc.ext)
 			suggest = append(suggest, kc.suggest)
 		}
@@ -49,11 +50,12 @@ func (r *cfg042) Check(t *Target) []finding.Finding {
 	if len(missing) == 0 {
 		return nil
 	}
+	sev, note := credentialCoverage(t, deny, len(missing) < len(keyCertExtensions))
 	return []finding.Finding{{
 		RuleID:   "CFG042",
-		Severity: finding.Error,
+		Severity: sev,
 		File:     t.SettingsFile,
 		Message: "permissions.deny does not restrict private-key / certificate files (" + strings.Join(missing, ", ") +
-			") — Claude can read unrotatable cryptographic material; add " + strings.Join(suggest, ", ") + " to permissions.deny" + userScopeNote(t),
+			") — Claude can read unrotatable cryptographic material; add " + strings.Join(suggest, ", ") + " to permissions.deny" + note + userScopeNote(t),
 	}}
 }

@@ -1,0 +1,202 @@
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
+name: Build image
+
+# Builds and pushes the container image, attests its provenance and SBOM and
+# signs it with cosign. Only docker.yml calls it, after its green-CI gate.
+#
+# Running the build in a reusable workflow makes this file, not the workflow a
+# tag push triggers, the signer of the provenance and the image signature: the
+# signing certificate names .github/workflows/build-image.yml. That isolation is
+# what GitHub documents as SLSA v1 Build Level 3 for artifact attestations
+# (#724). Verify with
+#   gh attestation verify oci://ghcr.io/cfgaudit/cfgaudit@<digest> -R cfgaudit/cfgaudit \
+#     --signer-workflow cfgaudit/cfgaudit/.github/workflows/build-image.yml
+
+on:
+  workflow_call:
+
+# Default-deny; the job grants only what it needs.
+permissions: {}
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: cfgaudit/cfgaudit
+
+jobs:
+  build-and-push:
+    name: Build and push image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read # checkout
+      packages: write # push the image to ghcr
+      id-token: write # keyless signing via Sigstore (cosign + attestations)
+      attestations: write # write provenance/SBOM attestations to the GitHub attestations API
+    steps:
+      # Allows only the hosts this job needs, as in build-release.yml (#672).
+      # The list is what the v1.17.0 image run connected to in audit mode,
+      # including the Alpine mirror and Go module hosts the Dockerfile's build
+      # stages reach. A build that needs a new host fails here: add the host,
+      # then re-run.
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: block
+          disable-telemetry: true
+          # *.actions.githubusercontent.com and the productionresultssa hosts
+          # (GitHub's job results storage) change from run to run.
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            raw.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            pkg-containers.githubusercontent.com:443
+            *.actions.githubusercontent.com:443
+            ghcr.io:443
+            registry-1.docker.io:443
+            auth.docker.io:443
+            production.cloudfront.docker.com:443
+            dl-cdn.alpinelinux.org:443
+            proxy.golang.org:443
+            sum.golang.org:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            timestamp.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            productionresultssa0.blob.core.windows.net:443
+            productionresultssa1.blob.core.windows.net:443
+            productionresultssa2.blob.core.windows.net:443
+            productionresultssa3.blob.core.windows.net:443
+            productionresultssa4.blob.core.windows.net:443
+            productionresultssa5.blob.core.windows.net:443
+            productionresultssa6.blob.core.windows.net:443
+            productionresultssa7.blob.core.windows.net:443
+            productionresultssa8.blob.core.windows.net:443
+            productionresultssa9.blob.core.windows.net:443
+            productionresultssa10.blob.core.windows.net:443
+            productionresultssa11.blob.core.windows.net:443
+            productionresultssa12.blob.core.windows.net:443
+            productionresultssa13.blob.core.windows.net:443
+            productionresultssa14.blob.core.windows.net:443
+            productionresultssa15.blob.core.windows.net:443
+            productionresultssa16.blob.core.windows.net:443
+            productionresultssa17.blob.core.windows.net:443
+            productionresultssa18.blob.core.windows.net:443
+            productionresultssa19.blob.core.windows.net:443
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest
+
+      # Build the image locally first and run it (#1065): it must report the
+      # tag's version and find the fixture's finding before anything is pushed.
+      # The push below reuses this build from the builder's cache.
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: false
+          load: true
+          tags: cfgaudit:smoke
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+
+      - name: Smoke-test the image
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          got=$(docker run --rm cfgaudit:smoke --version)
+          echo "$got"
+          test "$got" = "cfgaudit $VERSION"
+          proj=$(mktemp -d)
+          mkdir -p "$proj/.claude"
+          cp testdata/settings/invalid/CFG004_bypass_permissions.json "$proj/.claude/settings.json"
+          chmod -R a+rX "$proj" # the image runs as uid 65532
+          set +e
+          docker run --rm -v "$proj:/work:ro" -w /work cfgaudit:smoke --claude-version 2.1.0 --format json . > scan.json
+          rc=$?
+          set -e
+          echo "exit code $rc"
+          test "$rc" -eq 1
+          jq -e 'any(.[]; .RuleID == "CFG004")' scan.json > /dev/null
+
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            VERSION=${{ steps.meta.outputs.version }}
+
+      # Everything below binds to the immutable digest, never a tag: a tag can be
+      # repointed after the fact, so an attestation or signature attached to one
+      # would not prove anything about the artifact a user actually pulls.
+
+      # Provenance: proves this digest was built by this workflow from this repo
+      # at this commit. Verify with:
+      #   gh attestation verify oci://ghcr.io/cfgaudit/cfgaudit@<digest> -R cfgaudit/cfgaudit \
+      #     --signer-workflow cfgaudit/cfgaudit/.github/workflows/build-image.yml
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Keyless signature (Sigstore/Fulcio, identity = this workflow). Verify with:
+      #   cosign verify ghcr.io/cfgaudit/cfgaudit@<digest> \
+      #     --certificate-identity-regexp '^https://github.com/cfgaudit/cfgaudit/' \
+      #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
+      - name: Sign image
+        env:
+          IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+        run: cosign sign --yes "$IMAGE_DIGEST"
+
+      # upload-release-assets is off deliberately. The action defaults it to true
+      # and then attaches the SBOM to the GitHub Release, which needs
+      # contents: write — a permission this job has no other use for, and which
+      # the workflow's default-deny stance exists to avoid handing out.
+      #
+      # It went unnoticed until v1.11.0 because the upload only happens when a
+      # Release object already exists. Through v1.10.0 the Release workflow was
+      # still running when this step fired, so the action skipped it silently;
+      # at v1.11.0 the Release published seven seconds earlier and the step
+      # failed, taking the SBOM attestation below down with it. The SBOM lives
+      # on as an attestation bound to the digest, which is the durable form.
+      - name: Generate image SBOM
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+        with:
+          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-release-assets: false
+
+      - name: Attest image SBOM
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          sbom-path: sbom.spdx.json
+          push-to-registry: true

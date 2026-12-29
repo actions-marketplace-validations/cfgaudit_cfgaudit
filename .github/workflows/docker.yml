@@ -1,3 +1,6 @@
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
 name: Docker
 
 on:
@@ -10,9 +13,14 @@ on:
 # gate never holds signing rights it has no use for.
 permissions: {}
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: cfgaudit/cfgaudit
+# One run per tag at a time. A single tag push has been delivered as several
+# push events (v1.15.0 started four runs of each workflow in the same second),
+# and parallel runs collide on the same release assets and image tags. Queued
+# runs are not cancelled mid-publish; the gate below turns a queued duplicate
+# into a no-op once an earlier run for the same commit has succeeded.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   # A tag can point at any commit — including one whose CI failed, or one that
@@ -20,10 +28,14 @@ jobs:
   # this exact SHA before anything is published. Fails closed: no completed run
   # means no push.
   gate:
-    name: Require green CI
+    name: Require green CI and a signed tag
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      publish: ${{ steps.dedupe.outputs.publish }}
     permissions:
       actions: read # read this repo's workflow-run history
+      contents: read # read the gate script and .github/allowed_signers from main
     steps:
       - name: Require a successful CI run for this commit
         env:
@@ -40,96 +52,49 @@ jobs:
             exit 1
           fi
 
+      # The workflow file comes from the tagged commit, so the gate script and
+      # the list of keys allowed to sign come from main instead (#1098). The
+      # script also requires the commit to be on main.
+      - name: Require a tag signed by a listed maintainer key, on a commit on main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh api "repos/$REPO/contents/.github/scripts/verify-release-tag.sh?ref=$DEFAULT_BRANCH" \
+            -H "Accept: application/vnd.github.raw" > "$RUNNER_TEMP/verify-release-tag.sh"
+          bash "$RUNNER_TEMP/verify-release-tag.sh" gate "$REPO" "$TAG" "$SHA" "$DEFAULT_BRANCH"
+
+      - name: Skip a duplicate run of this tag
+        id: dedupe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          done=$(gh api \
+            "repos/$REPO/actions/workflows/docker.yml/runs?head_sha=$SHA&event=push&status=success" \
+            --jq "[.workflow_runs[] | select(.id != $RUN_ID)] | length")
+          if [ "$done" -gt 0 ]; then
+            echo "::notice::An earlier run of this workflow already published $SHA; nothing to do."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # The build, signature and attestations run in build-image.yml, so that file
+  # signs them (SLSA Build Level 3, #724). This job only calls it and grants it
+  # the permissions it needs.
   build-and-push:
     name: Build and push image
     needs: gate
-    runs-on: ubuntu-latest
+    if: needs.gate.outputs.publish == 'true'
     permissions:
       contents: read # checkout
       packages: write # push the image to ghcr
       id-token: write # keyless signing via Sigstore (cosign + attestations)
       attestations: write # write provenance/SBOM attestations to the GitHub attestations API
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
-
-      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - id: meta
-        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
-
-      - id: build
-        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            VERSION=${{ steps.meta.outputs.version }}
-
-      # Everything below binds to the immutable digest, never a tag: a tag can be
-      # repointed after the fact, so an attestation or signature attached to one
-      # would not prove anything about the artifact a user actually pulls.
-
-      # Provenance: proves this digest was built by this workflow from this repo
-      # at this commit. Verify with:
-      #   gh attestation verify oci://ghcr.io/cfgaudit/cfgaudit@<digest> -R cfgaudit/cfgaudit
-      - name: Attest image provenance
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
-        with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          push-to-registry: true
-
-      - name: Install cosign
-        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
-
-      # Keyless signature (Sigstore/Fulcio, identity = this workflow). Verify with:
-      #   cosign verify ghcr.io/cfgaudit/cfgaudit@<digest> \
-      #     --certificate-identity-regexp '^https://github.com/cfgaudit/cfgaudit/' \
-      #     --certificate-oidc-issuer https://token.actions.githubusercontent.com
-      - name: Sign image
-        env:
-          IMAGE_DIGEST: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-        run: cosign sign --yes "$IMAGE_DIGEST"
-
-      # upload-release-assets is off deliberately. The action defaults it to true
-      # and then attaches the SBOM to the GitHub Release, which needs
-      # contents: write — a permission this job has no other use for, and which
-      # the workflow's default-deny stance exists to avoid handing out.
-      #
-      # It went unnoticed until v1.11.0 because the upload only happens when a
-      # Release object already exists. Through v1.10.0 the Release workflow was
-      # still running when this step fired, so the action skipped it silently;
-      # at v1.11.0 the Release published seven seconds earlier and the step
-      # failed, taking the SBOM attestation below down with it. The SBOM lives
-      # on as an attestation bound to the digest, which is the durable form.
-      - name: Generate image SBOM
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
-        with:
-          image: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
-          format: spdx-json
-          output-file: sbom.spdx.json
-          upload-release-assets: false
-
-      - name: Attest image SBOM
-        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
-        with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
-          sbom-path: sbom.spdx.json
-          push-to-registry: true
+    uses: $/.github/workflows/build-image.yml

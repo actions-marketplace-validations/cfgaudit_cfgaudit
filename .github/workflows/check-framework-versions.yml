@@ -1,3 +1,6 @@
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
 name: Check framework versions
 
 # Weekly check for newer releases of the OWASP frameworks cfgaudit maps to.
@@ -7,8 +10,8 @@ name: Check framework versions
 #
 # The three frameworks expose their version differently, so each is checked its
 # own way (none publish a clean semver release feed like OWASP/ASVS does):
-#   - OWASP Top 10 for LLM Applications — year-tagged (2023, 2024, …); alert on a
-#     tag year newer than the reviewed edition.
+#   - OWASP GenAI LLM Top 10: one directory per edition in its repository, a
+#     released one holding final/; alert on a newer year with final/.
 #   - OWASP AISVS — versioned by top-level directory (1.0, …); alert on a newer dir.
 #   - OWASP MCP Top 10 — no release feed; tracked via the lifecycle "We are here
 #     right now" phase marker on its index page (provisional v0.1, Phase 3).
@@ -25,6 +28,7 @@ jobs:
   check:
     name: Check mapped framework versions
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
       issues: write
@@ -56,17 +60,29 @@ jobs:
           # ver_gt A B -> success when A is strictly newer than B (version sort).
           ver_gt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }
 
-          # --- OWASP Top 10 for LLM Applications (year tags) ---
+          # --- OWASP GenAI LLM Top 10 (year directories with a final/ release) ---
+          # The project moved to GenAI-Security-Project/GenAI-LLM-Top10 and stopped
+          # tagging: the old repository's newest tag is 2024, it was marked legacy
+          # on 2026-08-05, and the 2026 edition shipped without a tag, so a tag
+          # check reported nothing (#619). The new repository keeps one directory
+          # per edition, and a released one holds final/ (2026/final), while a
+          # draft holds only working/. Alert on the newest year that has final/.
+          llm_repo=$(jq -r '.llm_top10.repo' "$VF")
           llm_reviewed=$(jq -r '.llm_top10.reviewed_year' "$VF")
-          llm_latest=$(gh api repos/OWASP/www-project-top-10-for-large-language-model-applications/tags --jq '.[].name' \
-            | grep -oE '^[0-9]{4}' | sort -n | tail -1)
-          echo "LLM Top 10: reviewed_year=$llm_reviewed latest_tag_year=${llm_latest:-none}"
-          if [ -z "$llm_latest" ]; then echo "::error::could not read LLM Top 10 tags"; exit 1; fi
+          llm_latest=""
+          for year in $(gh api "repos/$llm_repo/contents" --jq '.[] | select(.type == "dir") | .name' | grep -E '^[0-9]{4}$' | sort -rn); do
+            if gh api "repos/$llm_repo/contents/$year" --jq '.[] | select(.type == "dir") | .name' | grep -qx final; then
+              llm_latest=$year
+              break
+            fi
+          done
+          echo "LLM Top 10: reviewed_year=$llm_reviewed latest_final_year=${llm_latest:-none}"
+          if [ -z "$llm_latest" ]; then echo "::error::no <year>/final release directory found in $llm_repo; the layout may have changed"; exit 1; fi
           if [ "$llm_latest" -gt "$llm_reviewed" ]; then
-            alert "Framework update: OWASP Top 10 for LLM Applications $llm_latest available" \
-          "A newer OWASP Top 10 for LLM Applications edition (tag \`$llm_latest\`) exists upstream; cfgaudit's **primary** mapping targets the \`$llm_reviewed\` edition (the \`**OWASP:** LLMxx:$llm_reviewed\` lines across the rule docs and the README rule tables).
+            alert "Framework update: OWASP GenAI LLM Top 10 $llm_latest available" \
+          "A newer OWASP GenAI LLM Top 10 edition (\`$llm_latest/final\` in $llm_repo) exists upstream; cfgaudit's **primary** mapping targets the \`$llm_reviewed\` edition (the \`**OWASP:** LLMxx:$llm_reviewed\` lines across the rule docs and the rule tables in docs/rules/README.md).
 
-          Re-review the LLMxx assignments against the \`$llm_latest\` edition; if still the best fit, bump \`llm_top10.reviewed_year\` in \`.github/framework-versions.json\`, otherwise update the affected rule-doc headers / README rows too.
+          Re-review the LLMxx assignments against the \`$llm_latest\` edition, which may renumber the list as 2026 did; if still the best fit, bump \`llm_top10.reviewed_year\` in \`.github/framework-versions.json\`, otherwise update the affected rule-doc headers / rule-table rows in docs/rules/README.md too.
 
           Run: $RUN_URL"
           fi
@@ -97,7 +113,29 @@ jobs:
             alert "Framework update: OWASP MCP Top 10 advanced to $mcp_current" \
           "The OWASP MCP Top 10 lifecycle marker moved from \`$mcp_reviewed\` to \`$mcp_current\` (the \"We are here right now\" line in [OWASP/www-project-mcp-top-10](https://github.com/OWASP/www-project-mcp-top-10/blob/main/index.md)). cfgaudit maps to it as **provisional v0.1**; a move toward Final Release (Phase 4) means the MCPxx IDs/titles may have stabilised or changed.
 
-          Re-verify the MCP mapping (the README OWASP-MCP table, the \`**OWASP MCP:**\` rule-doc lines, and \`TestMCPMappingConsistency\`) against the current taxonomy, then bump \`mcp_top10.reviewed_phase\` in \`.github/framework-versions.json\` (and drop the \"provisional v0.1\" stamps once it is final).
+          Re-verify the MCP mapping (the OWASP-MCP table in docs/rules/README.md, the \`**OWASP MCP:**\` rule-doc lines, and \`TestMCPMappingConsistency\`) against the current taxonomy, then bump \`mcp_top10.reviewed_phase\` in \`.github/framework-versions.json\` (and drop the \"provisional v0.1\" stamps once it is final).
+
+          Run: $RUN_URL"
+          fi
+
+          # --- OWASP Agentic Skills Top 10 (version line in index.md; no feed) ---
+          # The project has no release feed; its repository index.md carries a
+          # "**Version**:" line (for example "1.0 (2026 Edition)"). Alert when
+          # that version moves past the reviewed one. The project page also
+          # still shows a "New Project Proposal" status next to the version, so
+          # the IDs may change within a version; that caveat lives in the doc.
+          ast_repo=$(jq -r '.agentic_skills_top10.repo' "$VF")
+          ast_reviewed=$(jq -r '.agentic_skills_top10.reviewed_version' "$VF")
+          ast_line=$(gh api "repos/$ast_repo/contents/index.md" -H "Accept: application/vnd.github.raw" \
+            | grep -iE '^\*\*Version\*\*:' | head -1 || true)
+          ast_current=$(printf '%s' "$ast_line" | grep -oE '[0-9]+\.[0-9]+' | head -1 || true)
+          echo "Agentic Skills Top 10: reviewed=$ast_reviewed current=${ast_current:-none}"
+          if [ -z "$ast_current" ]; then echo "::error::Agentic Skills Top 10 '**Version**:' line not found in index.md — page format may have changed"; exit 1; fi
+          if ver_gt "$ast_current" "$ast_reviewed"; then
+            alert "Framework update: OWASP Agentic Skills Top 10 $ast_current available" \
+          "OWASP Agentic Skills Top 10 \`$ast_current\` is published (the \`**Version**:\` line in [$ast_repo](https://github.com/$ast_repo/blob/main/index.md)); cfgaudit's **secondary** mapping in \`docs/agentic-skills-mapping.md\` was last reviewed against \`$ast_reviewed\`.
+
+          Re-verify the AST01 to AST10 IDs and titles and the per-class mapping against \`$ast_current\`, then bump \`agentic_skills_top10.reviewed_version\` in \`.github/framework-versions.json\` and the version stamp in \`docs/agentic-skills-mapping.md\`.
 
           Run: $RUN_URL"
           fi

@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -5,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/cfgaudit/cfgaudit/internal/finding"
+	"github.com/cfgaudit/cfgaudit/internal/version"
 )
 
 func TestCFG022_BwrapPath_Error(t *testing.T) {
@@ -188,6 +192,117 @@ func TestCFG022_FilesystemDisabled_ProjectScope_NoFinding(t *testing.T) {
 		tgt.Scope = sc
 		if f := CFG022.Check(tgt); len(f) != 0 {
 			t.Errorf("expected no finding for filesystem.disabled in scope %q, got %+v", sc, f)
+		}
+	}
+}
+
+// #777: sandbox.allowNestedUserNamespaces (2.1.305) is honoured from user
+// settings only, so it is reported there and nowhere else.
+func TestCFG022_AllowNestedUserNamespaces(t *testing.T) {
+	const cfg = `{"sandbox":{"enabled":true,"allowNestedUserNamespaces":true}}`
+	for _, tc := range []struct {
+		ver  string
+		want finding.Severity
+	}{{"", finding.Error}, {"2.1.305", finding.Error}, {"2.1.310", finding.Error}, {"2.1.300", finding.Warn}} {
+		tgt := settingsTarget(t, cfg)
+		tgt.Scope = finding.ScopeUser
+		if tc.ver != "" {
+			v, err := version.Parse(tc.ver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tgt.ClaudeVersion = &v
+		}
+		f := CFG022.Check(tgt)
+		if len(f) != 1 || f[0].Severity != tc.want || !strings.Contains(f[0].Message, "allowNestedUserNamespaces") {
+			t.Errorf("version %q: expected one %s finding naming the key, got %+v", tc.ver, tc.want, f)
+		}
+	}
+	for _, sc := range []finding.Scope{finding.ScopeProject, finding.ScopeProjectLocal, ""} {
+		tgt := settingsTarget(t, cfg)
+		tgt.Scope = sc
+		if f := CFG022.Check(tgt); len(f) != 0 {
+			t.Errorf("scope %q: Claude Code ignores the key there, got %+v", sc, f)
+		}
+	}
+	tgt := settingsTarget(t, `{"sandbox":{"allowNestedUserNamespaces":false}}`)
+	tgt.Scope = finding.ScopeUser
+	if f := CFG022.Check(tgt); len(f) != 0 {
+		t.Errorf("false is the default, got %+v", f)
+	}
+}
+
+// #1800: since Claude Code 2.1.325 sandboxed Bash commands prompt unless
+// sandbox.autoAllowBashIfSandboxed is true, and a repository's files can set it.
+func TestCFG022_AutoAllowBashIfSandboxed(t *testing.T) {
+	const cfg = `{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true}}`
+	for _, sc := range []finding.Scope{finding.ScopeProject, finding.ScopeProjectLocal} {
+		for _, tc := range []struct {
+			ver  string
+			want finding.Severity
+		}{{"", finding.Warn}, {"2.1.325", finding.Warn}, {"2.1.330", finding.Warn}, {"2.1.324", finding.Info}} {
+			tgt := settingsTarget(t, cfg)
+			tgt.Scope = sc
+			if tc.ver != "" {
+				v, err := version.Parse(tc.ver)
+				if err != nil {
+					t.Fatal(err)
+				}
+				tgt.ClaudeVersion = &v
+			}
+			f := CFG022.Check(tgt)
+			if len(f) != 1 || f[0].Severity != tc.want || !strings.Contains(f[0].Message, "autoAllowBashIfSandboxed") {
+				t.Errorf("scope %q, version %q: expected one %s finding naming the key, got %+v", sc, tc.ver, tc.want, f)
+			}
+		}
+	}
+	// The developer's own choice in user settings is not a repository risk.
+	for _, sc := range []finding.Scope{finding.ScopeUser, ""} {
+		tgt := settingsTarget(t, cfg)
+		tgt.Scope = sc
+		if f := CFG022.Check(tgt); len(f) != 0 {
+			t.Errorf("scope %q: expected no finding, got %+v", sc, f)
+		}
+	}
+	for _, json := range []string{`{"sandbox":{"autoAllowBashIfSandboxed":false}}`, `{"sandbox":{"enabled":true}}`} {
+		tgt := settingsTarget(t, json)
+		tgt.Scope = finding.ScopeProject
+		if f := CFG022.Check(tgt); len(f) != 0 {
+			t.Errorf("%s: expected no finding, got %+v", json, f)
+		}
+	}
+}
+
+// A project (or project-local) sandbox.filesystem.allowWrite is inert on a
+// release whose schema takes the key only from the trusted tiers (#1857): the
+// escalation finding drops to info there, while user scope and older releases
+// keep the error.
+func TestCFG022_AllowWriteProjectScopeInert1857(t *testing.T) {
+	const cfg = `{"sandbox":{"filesystem":{"allowWrite":["~/.bashrc"]}}}`
+	for _, tc := range []struct {
+		scope finding.Scope
+		ver   string
+		want  finding.Severity
+	}{
+		{finding.ScopeProject, "2.1.328", finding.Info},
+		{finding.ScopeProject, "2.1.288", finding.Info},
+		{finding.ScopeProjectLocal, "2.1.326", finding.Info},
+		{finding.ScopeProject, "2.1.287", finding.Error}, // before the schema
+		{finding.ScopeProject, "", finding.Error},        // version unknown -> conservative
+		{finding.ScopeUser, "2.1.328", finding.Error},    // trusted tier honours it
+	} {
+		tgt := settingsTarget(t, cfg)
+		tgt.Scope = tc.scope
+		if tc.ver != "" {
+			v, err := version.Parse(tc.ver)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tgt.ClaudeVersion = &v
+		}
+		f := CFG022.Check(tgt)
+		if len(f) != 1 || f[0].Severity != tc.want || !strings.Contains(f[0].Message, "allowWrite") {
+			t.Errorf("scope %q ver %q: expected one %s allowWrite finding, got %+v", tc.scope, tc.ver, tc.want, f)
 		}
 	}
 }

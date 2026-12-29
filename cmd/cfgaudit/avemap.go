@@ -1,6 +1,11 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"regexp"
 
 	cfgaudit "github.com/cfgaudit/cfgaudit"
@@ -17,6 +22,14 @@ type jsonFinding struct {
 	finding.Finding
 	OWASP string `json:"OWASP,omitempty"`
 	AVEID string `json:"AVEID,omitempty"`
+}
+
+// encodeJSON writes the --format json report: the findings with their OWASP
+// and AVE ids, in the shape schema/findings.schema.json describes (#1078).
+func encodeJSON(w io.Writer, findings []finding.Finding) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(withTaxonomy(findings))
 }
 
 // withTaxonomy wraps each finding with its OWASP LLM and AVE ids for JSON output.
@@ -52,10 +65,17 @@ var aveByRule = map[string]string{
 	"CFG032": "AVE-2026-00025", // pseudo-system/role injection → conversation-history injection
 	"CFG033": "AVE-2026-00039", // image-exfil sink → covert channel
 	"CFG035": "AVE-2026-00011", // configure/trust MCP → dynamic tool call
+	"CFG113": "AVE-2026-00001", // fetch remote instructions and follow them → metamorphic payload via external config fetch
 	"CFG036": "AVE-2026-00003", // embedded exfil shell → credential exfil
+	"CFG120": "AVE-2026-00013", // exfil directive in prose → PII exfil
 	"CFG051": "AVE-2026-00048", // allowed-tools grant → unsafe delegation
 	"CFG056": "AVE-2026-00058", // broad trigger → deceptive trigger scope
 	"CFG057": "AVE-2026-00057", // encoded payload → obfuscated payload
+	"CFG119": "AVE-2026-00057", // obfuscated payload in a script an auto-run hook or task starts.
+	//                             Imperfect fit: CFG119 also fires on download-and-run plus a
+	//                             credential hunt without obfuscation, which no record covers.
+	"CFG141": "AVE-2026-00057", // a hook, MCP launch or task decodes an embedded payload → obfuscated payload
+	"CFG147": "AVE-2026-00057", // an auto-run command disguises its program name → obfuscated payload
 	"CFG081": "AVE-2026-00027", // survive compaction → multi-turn persistence
 	"CFG085": "AVE-2026-00048", // subagent perm mode → unsafe delegation
 	"CFG090": "AVE-2026-00032", // network reconnaissance instruction
@@ -67,6 +87,7 @@ var aveByRule = map[string]string{
 	"CFG028": "AVE-2026-00008", // write trust files → self-replication
 	"CFG037": "AVE-2026-00003", // SSH key read → credential exfil
 	"CFG038": "AVE-2026-00003", // env dump → credential exfil
+	"CFG148": "AVE-2026-00003", // command or script sends a credential file to the network → credential exfil
 	"CFG039": "AVE-2026-00005", // rm -rf → recursive filesystem destruction
 	"CFG072": "AVE-2026-00039", // DNS exfil → covert channel
 
@@ -76,11 +97,19 @@ var aveByRule = map[string]string{
 	"CFG054": "AVE-2026-00047", // entropy secret → hardcoded credentials
 	"CFG065": "AVE-2026-00047", // Continue inline apiKey → hardcoded credentials
 	"CFG073": "AVE-2026-00047", // crypto signing key → hardcoded credentials
-	"CFG052": "AVE-2026-00017", // name shadowing → server impersonation
 	"CFG059": "AVE-2026-00017", // typosquat → server impersonation
 	"CFG019": "AVE-2026-00055", // MCP inline script → untrusted launch config command exec
 	"CFG020": "AVE-2026-00055", // MCP env code injection → untrusted launch config command exec
 	"CFG070": "AVE-2026-00055", // MCP repo-relative command → untrusted launch config command exec
+	"CFG127": "AVE-2026-00055", // hidden-home MCP runtime → untrusted launch config command exec
+
+	// Bytecode poisoning (AVE-2026-00075), read from the .pyc header only.
+	"CFG129": "AVE-2026-00075", // .pyc that runs instead of its source
+
+	// Imperfect fits on one half of the rule each (#1616).
+	"CFG131": "AVE-2026-00073", // Junie proxy api-url only; the *-locations half has no class
+	"CFG132": "AVE-2026-00001", // OpenCode http(s) instructions/skills entry only, fetched when the
+	//                             config loads; the local-path half has no class
 
 	// Approval gate bypassed by declarative configuration (AVE-2026-00063).
 	// The record is explicit that it is "distinct from AVE-2026-00048" and
@@ -104,12 +133,21 @@ var aveByRule = map[string]string{
 	//                             with no instruction text. Same shape as CFG093.
 	"CFG105": "AVE-2026-00063", // committed OpenCode permission block: both reported cases
 	//                             (external_directory, reading .env) are prompts the file removes.
+	"CFG139": "AVE-2026-00063", // committed Kimi Code local.toml allow rules remove an approval prompt
+	//                             (not the additional_dir info finding) (#1793).
+	"CFG125": "AVE-2026-00063", // a command line that turns off a child agent's approval controls
+	"CFG146": "AVE-2026-00063", // disableAllHooks: true turns off every hook, and so every hook-based approval gate
+	//                             (--dangerously-skip-permissions, --yolo): no instruction text.
 
 	// Zero-click auto-run on project load (AVE-2026-00064).
 	"CFG047": "AVE-2026-00064", // .vscode/tasks.json folderOpen, Zed create_worktree hook task
 	"CFG086": "AVE-2026-00064", // committed hook on a zero-click event (workspaceOpen / SessionStart)
+	"CFG114": "AVE-2026-00064", // committed OpenCode plugin/tool code, imported at startup with no prompt
 	"CFG067": "AVE-2026-00064", // committed project-scoped hooks. Imperfect fit: the record is specific
 	//                             to project *load*, CFG067 flags committed hooks on any event.
+	"CFG134": "AVE-2026-00064", // pi project folder: packages and extensions loaded at startup
+	"CFG136": "AVE-2026-00064", // Claude Code plugin hooks module, run as code at session start
+	//                             once the plugin is enabled (measured for #1601)
 
 	// Unpinned dependency, supply-chain substitution (AVE-2026-00062).
 	"CFG010": "AVE-2026-00062", // MCP server unpinned @latest/:latest
@@ -118,14 +156,15 @@ var aveByRule = map[string]string{
 	"CFG089": "AVE-2026-00062", // this class; the enabledPlugins half is supply chain more broadly.
 	"CFG098": "AVE-2026-00062", // marketplace.json archive source with no sha256, npm source at a
 	//                             non-default registry: nothing pins what the entry installs.
+	"CFG143": "AVE-2026-00062", // a registry or index the repository chooses: the package is substituted at its source
 
-	// TLS verification disabled in component configuration (AVE-2026-00061).
-	"CFG075": "AVE-2026-00061", // MCP env/args TLS-verify killswitch
+	// CFG075 (an MCP server's env or args turn TLS verification off) maps no
+	// class: AVE v1.3.0 rejected AVE-2026-00061, a conventional weakness
+	// (CWE-295) with no agentic mechanism of its own (#1768).
 
 	// Hardcoded credentials (AVE-2026-00047), continued.
 	"CFG097": "AVE-2026-00047", // Gemini remote-agent auth literal. Only that half maps: the rule's
-	//                             cleartext agent_card_url has no AVE class (00061 is TLS-verify
-	//                             disabled, which is a different failure from no TLS at all).
+	//                             cleartext agent_card_url has no AVE class.
 
 	// Endpoint redirect via a static configuration value (AVE-2026-00073). The
 	// record names OTEL_EXPORTER_OTLP_ENDPOINT among its manifestations and is
@@ -176,6 +215,13 @@ var aveByRule = map[string]string{
 	// guardrail rather than an attacker behaviour. AVE-2026-00063 is a flag that
 	// removes a gate and AVE-2026-00068 is composition through shell state;
 	// neither is "the denylist misses an equivalent spelling".
+	// CFG112 (an MCP server sending a local file, chosen by a committed config,
+	// as its bearer token) is credential exfiltration through configuration;
+	// no record covers a config-declared credential source sent to a
+	// config-declared endpoint, so it is a gap.
+	// CFG111 (an invisible character leaving a deny/ask rule or hook matcher
+	// inert) is the same kind of ineffective guardrail, and unmapped for the
+	// same reason.
 	// CFG106 (Codex browser_use / computer_use granted from a committed config)
 	// would need AVE-2026-00063, which is a bypassed *human-approval* step. The
 	// rule deliberately does not claim that: config/read shows the repository's
@@ -187,9 +233,62 @@ var aveByRule = map[string]string{
 	// to an untrusted *MCP launch config*, and no record covers a configuration
 	// -declared process environment that loads code into every shell the agent
 	// runs. Reported as a gap rather than stretched onto 00055.
-	// CFG102 (two committed skills claiming one name) is name shadowing, but
+	// CFG110 (a Claude Code settings env block injecting code into every hook
+	// and Bash command) is the same gap on another file, for the same reason.
+	// CFG102 (two committed skills claiming one name) is name shadowing.
 	// AVE-2026-00017 is explicitly MCP server identity and AVE-2026-00066 is
-	// registry squatting on hallucinated names. Reported as a gap instead.
+	// registry squatting on hallucinated names, so neither fits. AVE-2026-00082
+	// (2026-09) is much closer — a local skill name collision resolved by load
+	// order — but it asserts two things this rule does not establish: that the
+	// shadowing is silent, and that the collision spans roots of differing
+	// trust. Measured for Claude Code, a duplicate inside one repository is
+	// resolved by qualification rather than silently shadowed ("the bare name
+	// always resolves to this unscoped skill; the variants are reachable only by
+	// their exact qualified names"), and the cross-root case needs the
+	// machine-wide view a repository-scoped scanner does not have. Still a gap,
+	// now a narrower one.
+	// CFG108 (a committed .claude/scheduled_tasks.json self-enabling the cron
+	// scheduler and firing a repo-authored prompt) has no record: the closest,
+	// AVE-2026-00063, is a bypassed *human* approval gate, but CFG108 does not
+	// bypass a gate — the file's presence creates a new autonomous channel that
+	// enqueues a prompt on a timer. No record covers a config-declared scheduler
+	// that fires prompts, so it is a gap rather than stretched onto 00063.
+	// CFG109 (a committed agent config file that does not parse, so the settings
+	// it declares are not in force) has no record, and the whole record set was
+	// read to be sure: none of the 59 static_detection classes is about a
+	// declared configuration that fails to load. The nearest is AVE-2026-00083
+	// (2026-09), a protection mechanism that executes but never evaluates its
+	// verdict — the same *effect*, a guardrail that reads as present and is not,
+	// but it is runtime_observed and scoped to the mechanism's own comparison
+	// logic, while CFG109 is a file the agent never loads at all. AVE-2026-00063
+	// is a gate a configuration removes; CFG109's file declares nothing that
+	// takes effect. Mapping it to either would assert a mechanism the rule does
+	// not claim, so it is reported as a gap: "a repository declares guardrails
+	// that never load, and its files read as configured".
+	// Rules added for v1.21.0, unmapped (#1616):
+	// CFG124 (an MCP server that is a full coding agent): no record covers
+	// delegation to an agent with its own tools and approvals through MCP.
+	// CFG126 (a pinned known-vulnerable package version): the same reason as
+	// CFG128. AVE-2026-00062 is a version left unpinned; this rule fires on a
+	// pinned one.
+	// CFG130 (goose recipe retry commands and plugin command hooks): the recipe
+	// commands run when someone runs the recipe, not at project load, so
+	// AVE-2026-00064 does not hold.
+	// CFG133 (a VS Code settings file relaxing the agent sandbox):
+	// AVE-2026-00063 is a human-approval step, and a sandbox is containment.
+	// CFG135 (a plugin.json component path that leaves the plugin root): no
+	// record covers a manifest path escape.
+	// Rules added for v1.24.0, unmapped (#1908):
+	// CFG149 (a committed instruction telling the agent to run a local script
+	// without reading its source first) has no record: none covers an
+	// instruction that suppresses the agent's own source-inspection step before
+	// it runs a local script. AVE-2026-00021 removes a *human* confirmation step,
+	// a different axis; AVE-2026-00088 is runtime_observed and about an
+	// agent-written file run by a privileged component, not a committed
+	// instruction to skip reading an existing script; AVE-2026-00034 is a
+	// dynamic import from an unverified *external* URL, while CFG149 fires on a
+	// local script shipped with the skill (the external-fetch axis is already
+	// CFG113 -> 00001 and CFG143). Reported as a gap.
 }
 
 // ruleAVE returns the primary AVE id for a rule, or "" if none is mapped.

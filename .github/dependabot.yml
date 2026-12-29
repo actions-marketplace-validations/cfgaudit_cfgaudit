@@ -1,3 +1,6 @@
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
 version: 2
 
 # cooldown holds a version update back until the release has been public for a
@@ -24,6 +27,59 @@ updates:
 
   - package-ecosystem: docker
     directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+
+  # CI tool pins (#677): zizmor by hash for the zizmor job, ajv from a
+  # lockfile for the schema validation job, gobco from its go.sum for the
+  # branch coverage job (#756).
+  - package-ecosystem: gomod
+    directory: /.github/tools/gobco
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+
+  # benchstat for the Benchmarks job (#1016).
+  - package-ecosystem: gomod
+    directory: /.github/tools/benchstat
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+
+  # deadcode for the Dead code job (#1099).
+  - package-ecosystem: gomod
+    directory: /.github/tools/deadcode
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: pip
+    directory: /.github/tools/zizmor
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: docker
+    directory: /.github/tools/reuse
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 7
+
+  - package-ecosystem: npm
+    directory: /.github/tools/ajv
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

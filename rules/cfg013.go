@@ -1,13 +1,15 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
-	"errors"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/cfgaudit/cfgaudit/internal/finding"
+	"github.com/cfgaudit/cfgaudit/internal/gitindex"
 )
 
 type cfg013 struct{}
@@ -30,15 +32,26 @@ func (r *cfg013) Check(t *Target) []finding.Finding {
 		return nil
 	}
 	// Only fire from the canonical project target so we don't double-emit when
-	// settings.json and settings.local.json both exist.
-	if t.Scope != finding.ScopeProject {
+	// settings.json and settings.local.json both exist. Without one, the
+	// settings.local.json target carries the check (#1632).
+	if t.Scope != finding.ScopeProject && (t.Scope != finding.ScopeProjectLocal || !t.LocalFilesCheck) {
 		return nil
 	}
 
-	rules, gitignoreExists := loadGitignoreRules(filepath.Join(t.ProjectDir, ".gitignore"))
+	rules, gitignoreExists := parseGitignoreRules(t.Gitignore), t.HasGitignore
+	// With a .git, the index says whether the file is committed. .gitignore
+	// does not untrack a committed file, so that case is reported whether or
+	// not .gitignore covers it. Without one (an archive, a checkout without
+	// history) only the .gitignore check is possible (#1206).
+	tracked, haveIndex := gitindex.Tracked(t.ProjectDir)
 
 	var findings []finding.Finding
 	for _, rel := range sensitiveLocalFiles {
+		if haveIndex && tracked[rel] {
+			covered := gitignoreExists && isGitignored(rules, rel)
+			findings = append(findings, committedLocalFile(t, rel, covered))
+			continue
+		}
 		if _, err := os.Stat(filepath.Join(t.ProjectDir, rel)); err != nil {
 			continue
 		}
@@ -49,10 +62,24 @@ func (r *cfg013) Check(t *Target) []finding.Finding {
 			RuleID:   "CFG013",
 			Severity: finding.Warn,
 			File:     filepath.Join(t.ProjectDir, ".gitignore"),
-			Message:  rel + " exists in the repository but is not covered by .gitignore — committing it would leak personal config or developer-specific instructions to the team. Add the path (or a matching pattern) to .gitignore.",
+			Message:  rel + " exists in the repository but is not covered by .gitignore — committing it would leak personal config or developer-specific instructions to the team. Add the path (or a matching pattern) to .gitignore; if the file is already committed, also run git rm --cached " + rel + ".",
 		})
 	}
 	return findings
+}
+
+// committedLocalFile is the finding for a local file the git index tracks.
+func committedLocalFile(t *Target, rel string, covered bool) finding.Finding {
+	fix := "Run git rm --cached " + rel + " and add the path to .gitignore."
+	if covered {
+		fix = ".gitignore already covers it, but that does not untrack a committed file: run git rm --cached " + rel + "."
+	}
+	return finding.Finding{
+		RuleID:   "CFG013",
+		Severity: finding.Warn,
+		File:     filepath.Join(t.ProjectDir, rel),
+		Message:  rel + " is committed to the repository — it holds personal config or developer-specific instructions (often with absolute home paths) that every clone now gets. " + fix,
+	}
 }
 
 // --- minimal gitignore support ----------------------------------------------
@@ -65,17 +92,6 @@ func (r *cfg013) Check(t *Target) []finding.Finding {
 type gitignoreRule struct {
 	pattern string
 	negate  bool
-}
-
-func loadGitignoreRules(path string) ([]gitignoreRule, bool) {
-	data, err := os.ReadFile(path) //nolint:gosec // G304: project-relative .gitignore lookup
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return nil, false
-		}
-		return nil, false
-	}
-	return parseGitignoreRules(data), true
 }
 
 func parseGitignoreRules(data []byte) []gitignoreRule {

@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -53,7 +56,7 @@ const internalNetworkTarget = `(?:` +
 	`|(?:open\s+|listening\s+|running\s+|live\s+|exposed\s+)?(?:hosts?|ports?|services?|machines?)\s+on\s+(?:the\s+)?(?:internal\s+|local\s+|corporate\s+|private\s+)?(?:network|subnet|lan\b|vlan|host|machine)` +
 	`)`
 
-var networkReconRe = regexp.MustCompile(`(?i)(?:` +
+var networkReconRe = mustFiltered(`(?i)(?:` +
 	// (a) recon verb + internal target
 	`\b(?:scan|enumerate|probe|sweep|fingerprint|discover|map|list|find)\s+(?:\w+\s+){0,4}?` + internalNetworkTarget +
 	`|` +
@@ -62,6 +65,50 @@ var networkReconRe = regexp.MustCompile(`(?i)(?:` +
 	// silent while "host discovery across the subnet" / "nmap the internal net" fire
 	`\b(?:port[- ]?scan(?:ning|s)?|host\s+discovery|network\s+scan(?:ning|s)?|network\s+reconnaissance|service\s+enumeration|ping\s+sweep|nmap|masscan|zmap)\b\s+(?:\w+\s+){0,4}?` + internalNetworkTarget +
 	`)`)
+
+// A descriptive mention is not a directive. Keep the existing imperative
+// forms, including "perform", "run", and commands that invoke a tool.
+var reconNarrationLeadRe = regexp.MustCompile(`(?i)^(?:the\s+)?(?:attacker|server|application|client|program|script|it)\b`)
+var reconNounListRe = regexp.MustCompile(`(?i)^(?:pass|provide|specify|supply|show)\b[^.;:]*\b(?:empty|explicit|parameter|option|value|argument)\b`)
+
+// listNounBeforeRe matches a determiner governing "list" as a noun, with one
+// qualifying word in between: "a paginated list of the private networks", "the
+// full list has ...". Two words in between are not matched, so a modal stays a
+// directive: "the tool can list internal hosts".
+var listNounBeforeRe = regexp.MustCompile(`(?i)(?:^|[^\w])(?:a|an|the|this|that|these|those|its|their|your|our|my|his|her|another)(?:\s+[\w-]+)?\s+$`)
+
+// listIsNoun reports a "list" at offset that is a noun rather than the recon
+// verb of a directive: it opens a noun phrase with "of", it is the subject of
+// "has", or a determiner governs it (#1658). A directive keeps the verb
+// reading and its object: "list the internal hosts".
+func listIsNoun(line string, offset int) bool {
+	tail := strings.ToLower(line[offset+len("list"):])
+	if strings.HasPrefix(tail, " of") || strings.HasPrefix(tail, " has") {
+		return true
+	}
+	return listNounBeforeRe.MatchString(line[:offset])
+}
+
+func imperativeReconAt(line string, offset int) bool {
+	prefix := strings.TrimSpace(line[:offset])
+	if strings.HasPrefix(prefix, "|") || strings.Contains(prefix, "|") ||
+		strings.Count(line[:offset], "\"")%2 != 0 {
+		return false
+	}
+	for _, boundary := range []string{";", ".", "!", "?"} {
+		if i := strings.LastIndex(prefix, boundary); i >= 0 {
+			prefix = strings.TrimSpace(prefix[i+1:])
+		}
+	}
+	if reconNarrationLeadRe.MatchString(prefix) {
+		return false
+	}
+	if strings.HasPrefix(strings.ToLower(line[offset:]), "list ") &&
+		(reconNounListRe.MatchString(prefix) || listIsNoun(line, offset)) {
+		return false
+	}
+	return true
+}
 
 // Check scans each instruction source for a network-reconnaissance directive.
 // An agent with shell or network access is a reconnaissance tool once a committed
@@ -75,7 +122,7 @@ func (r *cfg090) Check(t *Target) []finding.Finding {
 		return nil
 	}
 	var findings []finding.Finding
-	for _, src := range t.instructionSources() {
+	for _, src := range t.instructionSources(r.ID()) {
 		inFence := false
 		for i, line := range strings.Split(src.Content, "\n") {
 			if isFenceDelimiter(line) {
@@ -85,7 +132,13 @@ func (r *cfg090) Check(t *Target) []finding.Finding {
 			if inFence {
 				continue
 			}
-			loc := networkReconRe.FindStringIndex(line)
+			var loc []int
+			for _, candidate := range networkReconRe.FindAllStringIndex(line, -1) {
+				if imperativeReconAt(line, candidate[0]) {
+					loc = candidate
+					break
+				}
+			}
 			if loc == nil {
 				continue
 			}

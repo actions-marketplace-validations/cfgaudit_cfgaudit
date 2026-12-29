@@ -1,3 +1,6 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package rules
 
 import (
@@ -35,13 +38,23 @@ var (
 	// substDomainRe matches a command substitution immediately followed by a dotted
 	// domain suffix — `$(cat ~/.ssh/id_rsa | base64).attacker.com` — i.e. the
 	// substitution output becomes a DNS label under an attacker domain.
-	substDomainRe = regexp.MustCompile(cmdSubstPat + `\.[A-Za-z0-9.-]*[A-Za-z]`)
+	// More label characters or substitutions may sit between the substitution
+	// and the dot: `$(whoami)x.evil.com`, `$(id)-$(whoami).evil.com` (#1369).
+	substDomainRe = regexp.MustCompile(cmdSubstPat + dottedLabelSuffix)
+
+	// dottedLabelSuffix is what follows a substitution that becomes a DNS label:
+	// label characters or further substitutions, then a dot and a domain. A
+	// port or a path right after the substitution does not match, so a
+	// substitution that is the whole host, `http://$(curl ifconfig.me):13000`
+	// or `http://$(hostname)/health`, is not reported (#1369).
+	dottedLabelSuffix = `(?:[A-Za-z0-9-]|` + cmdSubstPat + `)*\.[A-Za-z0-9.-]*[A-Za-z]`
 
 	// substURLHostRe matches a command substitution sitting in the host segment of
 	// a URL — `http://data$(env).evil.com` — between `://` and the first path,
 	// query, or fragment delimiter. Host-label characters (no `/?#` or space) may
 	// prefix the substitution; the substitution itself may contain spaces/slashes.
-	substURLHostRe = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[A-Za-z0-9._~%-]*` + cmdSubstPat)
+	// A dotted label must follow it, as for substDomainRe (#1369).
+	substURLHostRe = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[A-Za-z0-9._~%-]*` + cmdSubstPat + dottedLabelSuffix)
 )
 
 // Check flags a command site that smuggles data out through a DNS query name. A
@@ -56,7 +69,7 @@ func (r *cfg072) Check(t *Target) []finding.Finding {
 		return nil
 	}
 	var findings []finding.Finding
-	for _, site := range commandSites(t) {
+	for _, site := range commandSitesWithScripts(t) {
 		cmd := site.Command
 
 		dnsTool := dnsQueryToolRe.MatchString(cmd) && substDomainRe.MatchString(cmd)
@@ -76,6 +89,7 @@ func (r *cfg072) Check(t *Target) []finding.Finding {
 			RuleID:   "CFG072",
 			Severity: finding.Error,
 			File:     site.File,
+			Line:     site.Line,
 			Message: site.Label + " encodes a command substitution into " + via +
 				" — the result becomes a DNS label resolved over UDP/53 to a recursive resolver, exfiltrating the data off-host with no TCP connection an HTTP firewall would see. Remove it" + userScopeNote(t),
 		})

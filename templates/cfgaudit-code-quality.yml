@@ -1,8 +1,11 @@
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
 # cfgaudit GitLab CI/CD component — surface findings inline in merge requests
 # via a GitLab Code Quality (Code Climate) report.
 #
 #   include:
-#     - component: gitlab.com/cfgaudit/cfgaudit/cfgaudit-code-quality@v1.13.0
+#     - component: gitlab.com/cfgaudit/cfgaudit/cfgaudit-code-quality@v1.24.0
 #       inputs:
 #         path: .
 #
@@ -17,9 +20,38 @@ spec:
     path:
       default: "."
       description: Directory to scan.
+      # Interpolated into the script inside double quotes (#798): path
+      # characters and $VAR or ${VAR} references only, no quotes, backticks or
+      # $( ).
+      regex: '^([A-Za-z0-9 ._/@+-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*$'
+    config:
+      default: ""
+      description: >-
+        .cfgaudit.yml to use instead of the one in the scanned directory. For merge
+        requests from people you do not fully trust, point it at a file the merge
+        request cannot change, such as a File-type CI/CD variable ($CFGAUDIT_CONFIG).
+      # Interpolated into the script inside double quotes (#798): path
+      # characters and $VAR or ${VAR} references only, no quotes, backticks or
+      # $( ).
+      regex: '^([A-Za-z0-9 ._/@+-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*$'
+    baseline:
+      default: ""
+      description: >-
+        Baseline file written by `cfgaudit baseline` (#998): the findings it lists
+        are not reported and do not fail the job; secret findings always are. For
+        merge requests from people you do not fully trust, point it at a file the
+        merge request cannot change, such as a File-type CI/CD variable. Needs
+        cfgaudit 1.20.0 or later.
+      # Interpolated into the script inside double quotes (#798): path
+      # characters and $VAR or ${VAR} references only, no quotes, backticks or
+      # $( ).
+      regex: '^([A-Za-z0-9 ._/@+-]|\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\})*$'
     version:
-      default: "1.13.0"
-      description: cfgaudit ghcr.io image tag (pinned; do not use a moving tag).
+      default: "1.24.0"
+      description: >-
+        cfgaudit ghcr.io image tag (pinned; do not use a moving tag), optionally
+        with its digest: X.Y.Z@sha256:<digest>.
+      regex: '^[0-9]+\.[0-9]+\.[0-9]+(@sha256:[0-9a-f]{64})?$'
     allow_failure:
       type: boolean
       default: true
@@ -31,7 +63,9 @@ cfgaudit-code-quality:
     name: "ghcr.io/cfgaudit/cfgaudit:$[[ inputs.version ]]"
     entrypoint: [""]
   script:
-    - cfgaudit --format codeclimate "$[[ inputs.path ]]" > gl-code-quality-report.json; rc=$?; exit $rc
+    - set -- ; if [ -n "$[[ inputs.config ]]" ]; then set -- --config "$[[ inputs.config ]]"; fi
+    - if [ -n "$[[ inputs.baseline ]]" ]; then set -- "$@" --baseline "$[[ inputs.baseline ]]"; fi
+    - cfgaudit --format codeclimate "$@" "$[[ inputs.path ]]" > gl-code-quality-report.json; rc=$?; exit $rc
   allow_failure: $[[ inputs.allow_failure ]]
   artifacts:
     reports:
@@ -39,3 +73,5 @@ cfgaudit-code-quality:
     paths:
       - gl-code-quality-report.json
     when: always
+    # Long enough to cover a merge request review (#798).
+    expire_in: 30 days

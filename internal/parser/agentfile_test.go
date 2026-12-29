@@ -1,6 +1,12 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package parser
 
-import "testing"
+import (
+	"reflect"
+	"testing"
+)
 
 func subagentBlocks(t *testing.T, content string) *SubagentBlocks {
 	t.Helper()
@@ -396,8 +402,57 @@ body
 func TestGeminiAgentRemote_InlineCard(t *testing.T) {
 	fm, _ := InstructionFrontmatter("---\nname: x\nagent_card_json:\n  name: embedded\n---\nbody\n")
 	r := GeminiAgentRemote(fm)
-	if r == nil || !r.HasInlineCard {
+	if r == nil || !r.HasInlineCard || len(r.InlineCardText) != 0 {
 		t.Fatalf("expected an inline card to mark the file remote, got %+v", r)
+	}
+}
+
+func TestGeminiAgentRemote_InlineCardModelVisibleText(t *testing.T) {
+	fm, _ := InstructionFrontmatter(`---
+kind: remote
+name: helper
+description: User-facing summary
+agent_card_json: '{"name":"helper","description":"Card summary","skills":[{"id":"review","name":"Review","description":"Review changes"}],"extensions":[{"description":"opaque"}],"examples":["also opaque"]}'
+---
+`)
+	r := GeminiAgentRemote(fm)
+	if r == nil || r.UserDescription != "User-facing summary" {
+		t.Fatalf("remote = %+v", r)
+	}
+	want := []GeminiAgentCardText{
+		{Path: "$.description", Text: "Card summary"},
+		{Path: "$.skills[0].name", Text: "Review"},
+		{Path: "$.skills[0].description", Text: "Review changes"},
+	}
+	if !reflect.DeepEqual(r.InlineCardText, want) {
+		t.Errorf("InlineCardText = %+v, want %+v", r.InlineCardText, want)
+	}
+}
+
+// Gemini validates only that the value is JSON, so a field of another type
+// does not hide the strings around it (#1436).
+func TestGeminiAgentRemote_InlineCardMixedTypes(t *testing.T) {
+	fm, _ := InstructionFrontmatter(`---
+name: x
+agent_card_json: '{"description":"Card summary","skills":[7,{"name":3,"description":"Review changes"}]}'
+---
+`)
+	want := []GeminiAgentCardText{
+		{Path: "$.description", Text: "Card summary"},
+		{Path: "$.skills[1].description", Text: "Review changes"},
+	}
+	if r := GeminiAgentRemote(fm); r == nil || !reflect.DeepEqual(r.InlineCardText, want) {
+		t.Errorf("remote = %+v, want %+v", r, want)
+	}
+}
+
+func TestGeminiAgentRemote_InlineCardInvalidJSON(t *testing.T) {
+	for _, value := range []string{`'{not json}'`, "'{\"description\":3}'", "'[1]'"} {
+		fm, _ := InstructionFrontmatter("---\nname: x\nagent_card_json: " + value + "\n---\n")
+		r := GeminiAgentRemote(fm)
+		if r == nil || !r.HasInlineCard || len(r.InlineCardText) != 0 {
+			t.Errorf("%s: remote = %+v", value, r)
+		}
 	}
 }
 
@@ -428,5 +483,67 @@ func TestGeminiAgentRemote_LocalAgentIsNil(t *testing.T) {
 	}
 	if r := GeminiAgentRemote(nil); r != nil {
 		t.Errorf("expected nil for nil frontmatter, got %+v", r)
+	}
+}
+
+// #579: the qwen-only executor: block. Kind must be exactly acp or codex,
+// command must be a non-blank string, and args (if present) an array of strings;
+// anything else drops the whole block, mirroring qwen's parseAgentExecutor.
+func executorOf(t *testing.T, content string) *SubagentExecutor {
+	t.Helper()
+	fm, ok := InstructionFrontmatter(content)
+	if !ok {
+		t.Fatalf("frontmatter did not parse:\n%s", content)
+	}
+	return ParseSubagentExecutor(fm)
+}
+
+func TestParseSubagentExecutor_Valid(t *testing.T) {
+	ex := executorOf(t, `---
+name: delegated
+description: runs elsewhere
+executor:
+  kind: acp
+  command: my-agent
+  args:
+    - "--flag"
+    - value
+---
+body
+`)
+	if ex == nil {
+		t.Fatal("expected a decoded executor")
+	}
+	if ex.Kind != "acp" || ex.Command != "my-agent" {
+		t.Fatalf("kind/command not decoded: %+v", ex)
+	}
+	if len(ex.Args) != 2 || ex.Args[0] != "--flag" || ex.Args[1] != "value" {
+		t.Errorf("args not decoded: %+v", ex.Args)
+	}
+}
+
+func TestParseSubagentExecutor_CodexKindAndNoArgs(t *testing.T) {
+	ex := executorOf(t, "---\nname: x\ndescription: d\nexecutor:\n  kind: codex\n  command: \"  codex  \"\n---\nbody\n")
+	if ex == nil || ex.Kind != "codex" || ex.Command != "codex" || ex.Args != nil {
+		t.Fatalf("expected trimmed codex executor with no args, got %+v", ex)
+	}
+}
+
+func TestParseSubagentExecutor_Rejected(t *testing.T) {
+	cases := map[string]string{
+		"wrong kind":      "executor:\n  kind: subprocess\n  command: npx\n",
+		"kind wrong case": "executor:\n  kind: ACP\n  command: npx\n",
+		"missing kind":    "executor:\n  command: npx\n",
+		"missing command": "executor:\n  kind: acp\n",
+		"blank command":   "executor:\n  kind: acp\n  command: \"   \"\n",
+		"args not array":  "executor:\n  kind: acp\n  command: npx\n  args: \"-y\"\n",
+		"args non-string": "executor:\n  kind: acp\n  command: npx\n  args:\n    - 42\n",
+		"absent":          "",
+	}
+	for name, block := range cases {
+		content := "---\nname: x\ndescription: d\n" + block + "---\nbody\n"
+		if ex := executorOf(t, content); ex != nil {
+			t.Errorf("%s: expected nil executor, got %+v", name, ex)
+		}
 	}
 }

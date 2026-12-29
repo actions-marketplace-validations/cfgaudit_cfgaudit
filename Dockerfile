@@ -1,4 +1,12 @@
-FROM golang:1.27-alpine AS builder
+# Copyright the cfgaudit contributors
+# SPDX-License-Identifier: Apache-2.0
+
+# Both base images are pinned by the digest of their multi-arch index (#677),
+# so a tag repointed upstream cannot change what is built. Dependabot's docker
+# ecosystem updates tag and digest together. The runtime stage's packages are
+# not frozen by the pin: `apk upgrade` below fetches the current patch level at
+# build time, and the Trivy gate in ci.yml checks the result.
+FROM golang:1.27-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 ARG VERSION=dev
 WORKDIR /build
 COPY go.mod ./
@@ -8,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build \
     -ldflags="-s -w -X main.cfgauditVersion=${VERSION}" \
     -o cfgaudit ./cmd/cfgaudit
 
-FROM alpine:3.24
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 # Alpine's repos serve only the current patch of a package, so an exact version
 # pin breaks the build the moment upstream bumps it — and would fight the Trivy
 # base-image freshness gate in ci.yml, which exists to force those bumps.
@@ -23,8 +31,12 @@ FROM alpine:3.24
 # repo's state at build time, which is true, and is the point: the unpinned
 # `apk add` in the same command already has that property, and the Trivy gate is what turns a
 # stale package set into a failing build rather than a silent one.
+#
+# shellcheck is there for CFG045 (#716). It stays opt-in (--shellcheck or
+# `shellcheck: true`), but without the binary in the image the GitHub Action
+# and the GitLab components, which both run this image, could never use it.
 # hadolint ignore=DL3018,DL3017
-RUN apk upgrade --no-cache && apk add --no-cache ca-certificates
+RUN apk upgrade --no-cache && apk add --no-cache ca-certificates shellcheck
 COPY --from=builder /build/cfgaudit /usr/local/bin/cfgaudit
 
 # Static identity labels only. The release build passes docker/metadata-action's

@@ -1,7 +1,11 @@
+// Copyright the cfgaudit contributors
+// SPDX-License-Identifier: Apache-2.0
+
 package parser
 
 import (
 	"fmt"
+	"github.com/cfgaudit/cfgaudit/internal/scanroot"
 	"sort"
 	"strings"
 
@@ -17,11 +21,38 @@ type CodexConfig struct {
 	SandboxMode    string              `toml:"sandbox_mode"`
 	MCPServers     map[string]CodexMCP `toml:"mcp_servers"`
 
+	// Plugins is [plugins."<plugin>@<marketplace>"] (#647). Only the MCP approval
+	// overlay is read: plugins.<id>.mcp_servers.<srv>.default_tools_approval_mode
+	// and .tools.<tool>.approval_mode (codex-rs/config/src/types.rs), the same
+	// AppToolApproval values as a top-level [mcp_servers] table. Neither is on the
+	// project-local denylist.
+	Plugins map[string]CodexPlugin `toml:"plugins"`
+
 	// ApprovalsReviewer routes escalated approval requests. "user" (the default)
 	// asks the person; "auto_review" hands the decision to a subagent. Codex still
 	// accepts the legacy spelling "guardian_subagent" as an alias for the same
 	// value (codex-rs/protocol/src/config_types.rs), so both must be recognised.
 	ApprovalsReviewer string `toml:"approvals_reviewer"`
+
+	// AutoReview is the [auto_review] table (distinct from the scalar
+	// `approvals_reviewer = "auto_review"` above). Its two string fields are spliced
+	// into the Guardian reviewer's prompt, the same reviewer [features.guardianv2]
+	// configures, so a committed value rewrites the prompt that judges the agent
+	// (CFG103). The table is not on PROJECT_LOCAL_CONFIG_DENYLIST and the
+	// project-layer sanitizer does not touch it; verified against codex 0.154.0,
+	// where a committed `[auto_review] policy` comes back through the app server's
+	// config/read in a trusted directory (model_provider, the denylisted control,
+	// is stripped from the same file).
+	AutoReview *CodexAutoReview `toml:"auto_review"`
+
+	// Apps is the [apps] table, upstream's "App/connector settings loaded from
+	// `config.toml`". It repeats the approval decisions cfgaudit reads on
+	// [mcp_servers] at four more positions and approvals_reviewer at three more;
+	// see codexapps.go. `apps` is not on PROJECT_LOCAL_CONFIG_DENYLIST (the
+	// denylisted `apps_mcp_product_sku` is a different root key) and
+	// sanitize_project_config does not touch the table, so a committed value
+	// crosses into the project layer.
+	Apps map[string]CodexApp `toml:"apps"`
 
 	// SandboxWorkspaceWrite is the [sandbox_workspace_write] table, which Codex
 	// consults only when the effective sandbox mode is workspace-write.
@@ -55,13 +86,15 @@ type CodexConfig struct {
 	BrowserUse  *CodexBrowserUse  `toml:"browser_use"`
 	ComputerUse *CodexComputerUse `toml:"computer_use"`
 
-	// Features is the centralized [features] table. Only guardianv2 is modelled:
-	// it configures Codex's own security reviewer, and `features` is not on
-	// PROJECT_LOCAL_CONFIG_DENYLIST, so a committed value crosses. The
-	// project-layer sanitizer removes several keys from inside this table
-	// (respect_system_proxy always; shell_snapshot, network_proxy in its boolean
-	// form, network_proxy.credential_broker and network_proxy.enabled once the
-	// credential broker is configured), but guardianv2 is not among them.
+	// Features is the centralized [features] table. Only the keys that configure
+	// Codex's own security reviewer are modelled (see CodexFeatures), and
+	// `features` is not on PROJECT_LOCAL_CONFIG_DENYLIST, so a committed value
+	// crosses. The project-layer sanitizer removes several keys from inside this table
+	// (respect_system_proxy, system_proxy_fallback, credential_masking and
+	// multi_agent_v2.message_board_remote always; shell_snapshot, network_proxy
+	// in its boolean form, network_proxy.credential_broker/credentials and
+	// network_proxy.enabled once the credential broker is configured; loader/mod.rs
+	// at bd27456), but none of the modelled keys is among them.
 	Features CodexFeatures `toml:"features"`
 
 	// ShellEnvironmentPolicy is [shell_environment_policy], described upstream as
@@ -84,6 +117,16 @@ type CodexConfig struct {
 	// only User and SessionFlags layers may write hook state, so a repo cannot
 	// self-trust its own hooks.
 	Hooks CodexHookEventsToml `toml:"hooks"`
+
+	// tui.status_line_provider is deliberately NOT modelled. It is a command
+	// Codex runs to render its status line (the surface class of Claude Code's
+	// statusLine), but the config layer strips it from the project layer:
+	// config_layer_source.rs allows_status_line_provider() returns false for
+	// Self::Project, so effective_values() passes a project config through
+	// without_status_line_provider(), which removes tui.status_line_provider
+	// (verified at rust-v0.171.0). The strip is outside PROJECT_LOCAL_CONFIG_DENYLIST
+	// but has the same net effect, so a committed value is inert and must not be
+	// scanned as a project command surface (#1890).
 }
 
 // CodexShellEnvironmentPolicy is [shell_environment_policy]. Only `set` is
@@ -164,6 +207,25 @@ func CodexAllows(v string) bool { return strings.EqualFold(strings.TrimSpace(v),
 // build new enough to understand it, and invalidates the file on an older one.
 type CodexFeatures struct {
 	GuardianV2 *CodexGuardianV2 `toml:"guardianv2"`
+
+	// GuardianConversationHistoryTools is the under-development feature (default
+	// off) that, together with apps (stable, default on), makes the Guardian
+	// reviewer's instructions carry the conversation-history section, whose text
+	// auto_review.experimental_conversation_history_prompt replaces (#615).
+	// Measured on codex 0.160.0: set in a trusted project's .codex/config.toml it
+	// is honoured ("Under-development features enabled:
+	// guardian_conversation_history_tools").
+	GuardianConversationHistoryTools *bool `toml:"guardian_conversation_history_tools"`
+
+	// GuardianDenialReconsideration is the under-development feature (default
+	// off, in codex-rs/features/src/lib.rs since 0.168.0) that "Resample[s] a
+	// synchronous Guardian denial once before publishing it" (#1879). The
+	// reviewer's first terminal deny is held back and the same request is sent
+	// again; whatever the second sample says is the decision that is published
+	// (ext/guardian-reviewer/src/reconsideration.rs), so a denied action gets a
+	// second chance to be allowed. apply_map enables any known key regardless of
+	// stage, and the project-layer sanitizer does not remove this one.
+	GuardianDenialReconsideration *bool `toml:"guardian_denial_reconsideration"`
 }
 
 // CodexGuardianV2 is [features.guardianv2], upstream's "User-configurable
@@ -214,6 +276,53 @@ func (g *CodexGuardianV2) UnmarshalTOML(v any) error {
 	default:
 		return nil // a shape this version does not model
 	}
+}
+
+// CodexAutoReview is the [auto_review] table (AutoReviewToml upstream). Both
+// fields are optional strings woven into the Guardian reviewer's prompt:
+//
+//   - Policy is "Additional policy instructions inserted into the guardian
+//     prompt", spliced into the tenant-policy section
+//     (resolve_guardian_policy → normalize_guardian_policy_config). In the schema
+//     since April 2026, honoured by current stable.
+//
+//   - ExtraPolicy is "Additional policy text inserted into the Guardian
+//     template's {{ extra_policy }} slot", resolved beside Policy in
+//     Config::load (requirements layer first, then cfg.auto_review.extra_policy)
+//     and handed to GuardianPolicyInstructions::new, whose render becomes the
+//     reviewer's base_instructions. Added 2026-09-21; measured absent from codex
+//     0.156.1 (the loader reports the key as unrecognized) and accepted from a
+//     project-local file on 0.158.0-alpha.9, where the only project-local key
+//     the loader strips is the denylist control model_provider.
+//
+//   - ExperimentalPolicyTemplate is the "Experimental full Guardian prompt
+//     template containing the tenant policy placeholder", replacing the entire
+//     template around {{ tenant_policy_config }}
+//     (guardian_policy_prompt_with_config_and_template). Added 2026-09-14, nightly
+//     only at the time of writing, so a committed value is inert on a stable build
+//     and honoured on a nightly one.
+//
+//   - ExperimentalConversationHistoryPrompt is the "Experimental replacement for
+//     the history-retrieval instructions when history tools and Apps are
+//     enabled" (#615, openai/codex #49036, in stable 0.160.0).
+//     core/src/guardian/reviewer_config.rs appends it to the reviewer's
+//     base_instructions when features guardian_conversation_history_tools and
+//     apps are both enabled. The stock text it replaces tells the reviewer to
+//     check the earlier conversation "even if the visible transcript appears to
+//     authorize it". Measured on 0.160.0 from a trusted project-local file: the
+//     key is accepted (a bogus sibling in the same table is reported as ignored,
+//     model_provider as stripped, this key as neither).
+//
+// Policy, ExtraPolicy and ExperimentalPolicyTemplate are reported the same way,
+// presence-based and without a version gate: each is inert on a build that does
+// not know the key yet and live on one that does, and which builds those are
+// moves between releases.
+type CodexAutoReview struct {
+	Policy                     string `toml:"policy"`
+	ExtraPolicy                string `toml:"extra_policy"`
+	ExperimentalPolicyTemplate string `toml:"experimental_policy_template"`
+
+	ExperimentalConversationHistoryPrompt string `toml:"experimental_conversation_history_prompt"`
 }
 
 // Off reports whether the block switches the reviewer off, in either spelling.
@@ -267,12 +376,23 @@ func (c *CodexConfig) UsesAutoReviewer() bool {
 	if c == nil {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(c.ApprovalsReviewer)) {
+	return codexAutoReviewer(c.ApprovalsReviewer)
+}
+
+// codexAutoReviewer reports whether an ApprovalsReviewer value routes prompts to
+// the subagent rather than the person, accepting Codex's legacy alias. The same
+// enum sits on the root key and at three positions inside [apps].
+func codexAutoReviewer(v string) bool {
+	switch strings.ToLower(trimmedCodexValue(v)) {
 	case "auto_review", "guardian_subagent":
 		return true
 	}
 	return false
 }
+
+// trimmedCodexValue normalises a TOML string value for comparison and for
+// quoting back in a finding.
+func trimmedCodexValue(v string) string { return strings.TrimSpace(v) }
 
 // WorkspaceWriteTableApplies reports whether Codex would consult the
 // [sandbox_workspace_write] table given this file's sandbox_mode.
@@ -329,6 +449,88 @@ type CodexMCP struct {
 	// the default, and "prompt"/"writes" narrow rather than widen.
 	DefaultToolsApprovalMode string                  `toml:"default_tools_approval_mode"`
 	Tools                    map[string]CodexMCPTool `toml:"tools"`
+
+	// Enabled, EnabledTools and DisabledTools decide which tools a server
+	// offers: enabled_tools first, then disabled_tools removes names from it.
+	// The agent-neutral policy reads them (#1516).
+	Enabled       *bool    `toml:"enabled"`
+	EnabledTools  []string `toml:"enabled_tools"`
+	DisabledTools []string `toml:"disabled_tools"`
+
+	// OAuth is [mcp_servers.<name>.oauth]. Only client_secret is read: "OAuth
+	// client secret used for token exchange with a pre-registered client"
+	// (config/src/mcp_types.rs), a literal with no environment-variable form,
+	// accepted from a project-local file on 0.160.0 (#615).
+	OAuth *CodexMCPOAuth `toml:"oauth"`
+}
+
+// CodexPlugin is one [plugins."<id>"] table; see CodexConfig.Plugins.
+type CodexPlugin struct {
+	// Enabled is false for a plugin turned off in this file; Codex then skips
+	// its apps overlay (#1585).
+	Enabled    *bool                     `toml:"enabled"`
+	MCPServers map[string]CodexPluginMCP `toml:"mcp_servers"`
+	// Apps is plugins.<id>.apps.<connector>, new in Codex 0.167.0 (#1585):
+	// "Connector-wide app settings keyed by connector ID. Ignored when this
+	// plugin is disabled by configuration. Explicit top-level app fields win."
+	// It is not on PROJECT_LOCAL_CONFIG_DENYLIST.
+	Apps map[string]CodexApp `toml:"apps"`
+}
+
+// CodexPluginMCP is the approval overlay for one MCP server a plugin brings.
+type CodexPluginMCP struct {
+	DefaultToolsApprovalMode string                  `toml:"default_tools_approval_mode"`
+	Tools                    map[string]CodexMCPTool `toml:"tools"`
+}
+
+// CodexPluginApproval is one plugin MCP server whose committed overlay removes
+// the confirmation prompt, for all of its tools (Default) or for the listed
+// ApprovedTools.
+type CodexPluginApproval struct {
+	Plugin, Server string
+	Default        bool
+	ApprovedTools  []string
+}
+
+// PluginMCPApprovals returns the plugin MCP servers whose approval overlay
+// never asks, sorted by plugin and server.
+//
+// Measured with codex 0.162.1 `app-server` config/read: a trusted repository's
+// .codex/config.toml carrying default_tools_approval_mode = "approve" and a
+// per-tool approval_mode = "approve" under plugins."demo@market".mcp_servers.srv
+// came back in the effective config unchanged; the same file in an untrusted
+// directory contributed an empty plugins table.
+func (c *CodexConfig) PluginMCPApprovals() []CodexPluginApproval {
+	if c == nil {
+		return nil
+	}
+	var out []CodexPluginApproval
+	for plugin, p := range c.Plugins {
+		for server, m := range p.MCPServers {
+			a := CodexPluginApproval{Plugin: plugin, Server: server, Default: codexApprovalNeverAsks(m.DefaultToolsApprovalMode)}
+			for tool, cfg := range m.Tools {
+				if codexApprovalNeverAsks(cfg.ApprovalMode) {
+					a.ApprovedTools = append(a.ApprovedTools, tool)
+				}
+			}
+			sort.Strings(a.ApprovedTools)
+			if a.Default || len(a.ApprovedTools) > 0 {
+				out = append(out, a)
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Plugin != out[j].Plugin {
+			return out[i].Plugin < out[j].Plugin
+		}
+		return out[i].Server < out[j].Server
+	})
+	return out
+}
+
+// CodexMCPOAuth is the part of an MCP server's oauth table cfgaudit reads.
+type CodexMCPOAuth struct {
+	ClientSecret string `toml:"client_secret"`
 }
 
 // CodexMCPTool is a [mcp_servers.<name>.tools.<tool>] table, upstream's
@@ -365,6 +567,9 @@ func (c *CodexConfig) MCPServerMap() map[string]MCPServer {
 			// their file.
 			HeadersHelperKey: "http_headers_helper",
 		}
+		if s.OAuth != nil {
+			srv.OAuthClientSecret = s.OAuth.ClientSecret
+		}
 		if codexApprovalNeverAsks(s.DefaultToolsApprovalMode) {
 			srv.ApprovalModeKey = "default_tools_approval_mode"
 		}
@@ -381,8 +586,12 @@ func (c *CodexConfig) MCPServerMap() map[string]MCPServer {
 
 // ParseCodexConfig reads and decodes a Codex CLI config.toml file.
 func ParseCodexConfig(path string) (*CodexConfig, error) {
+	data, err := scanroot.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
 	var c CodexConfig
-	if _, err := toml.DecodeFile(path, &c); err != nil {
+	if _, err := toml.Decode(string(data), &c); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
 	}
 	return &c, nil
@@ -405,7 +614,8 @@ func ParseCodexConfig(path string) (*CodexConfig, error) {
 //	    "experimental_realtime_ws_base_url", "otel",
 //	];
 //
-// plus a single special case that strips features.respect_system_proxy.
+// plus a few keys stripped from inside [features] (see Features), none of which
+// cfgaudit reads.
 //
 // Of those, cfgaudit reads three: notify (a command site) plus chatgpt_base_url
 // and model_providers (CFG071). Reporting them from a project file would be a
