@@ -34,6 +34,6 @@ jobs:
         with:
           languages: go
       - uses: github/codeql-action/autobuild@e58424170fb0262c8d7ed60a2e84b9bffe205c67 # codeql-bundle-v2.26.1
-      - uses: github/codeql-action/analyze@e58424170fb0262c8d7ed60a2e84b9bffe205c67 # codeql-bundle-v2.26.1
+      - uses: github/codeql-action/analyze@43823006c2d6e078f030f23b810e689de02a1268 # codeql-bundle-v2.26.1
         with:
           category: "/language:go"
